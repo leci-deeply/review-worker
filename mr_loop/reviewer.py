@@ -105,7 +105,8 @@ _HIGH_RISK_CHECKLIST = """### 高频漏检核查清单（按本次改动涉及�
 1. **跨事务 / 外部调用 / 回调后的状态一致性**：外部 RPC、HTTP 请求或回调返回后，是否仍复用调用前读取的角色、状态、版本号或首次查询 ID，导致在并发提交或状态变更（READ COMMITTED）下写出陈旧数据或错误跳过校验。
 2. **多步发布 / 回滚与故障恢复原子性**：涉及多资源变更（如配置、策略、Deployment/Pod、多节点）时，异常回滚是否只恢复部分资源、是否因单份「上一版快照」导致跨版本回滚（如 C→A）或重复执行覆盖基线；状态回读失败时是否静默吞错继续执行；运维命令/探针是否缺少前置权限（如 `get pods`）、校验过于宽松或仅校验单一节点。
 3. **数据库与代码层大小写 / 编码语义差异**：SQL 大小写不敏感排序规则（如 `utf8mb4_0900_ai_ci`）查出的记录，在 Python/JS 代码层用区分大小写的 `dict` 或集合索引时是否返回 `None`、漏匹配或抛异常。
-4. **前端布局极端视口、弹窗期静默刷新与旧版回退路径**：移动端横屏或小高度视口下预览/内容区是否被挤压或裁切；弹窗/编辑态打开期间后台静默刷新事件是否被直接丢弃而非延迟补刷；历史兼容分支或 fallback URL 是否漏传必要查询参数（如 `?v=1`）。"""
+4. **前端布局极端视口、弹窗期静默刷新与旧版回退路径**：移动端横屏或小高度视口下预览/内容区是否被挤压或裁切；弹窗/编辑态打开期间后台静默刷新事件是否被直接丢弃而非延迟补刷；历史兼容分支或 fallback URL 是否漏传必要查询参数（如 `?v=1`）。
+5. **跨入口规则一致性**：改动鉴权、过滤、缓存键或资源有效性校验时，横向核对列表接口、详情接口、单条鉴权（如 `allows_all`）与上下文筛选（如选定团队/项目）是否共用同一套解析与拒绝逻辑，避免列表能查出但详情 404 或单条与列表权限不一致。"""
 
 
 def build_review_prompt(
@@ -125,17 +126,10 @@ def build_review_prompt(
     if extra_instructions.strip():
         extra_block = f"\n## 额外审查要求\n{extra_instructions.strip()}\n"
 
+    # Do not inject previously deferred items as a "do not report" blindfold into Codex:
+    # keep reviewer objective and let Arbiter handle triage with full context.
+    _ = deferred_issues
     deferred_block = ""
-    if deferred_issues:
-        d_lines = [
-            f"- [{d.get('file', '')}] {d.get('title', '')}（已裁决降级备案：{d.get('reason', '')}）"
-            for d in deferred_issues[-12:]
-        ]
-        deferred_block = (
-            "\n## 已裁决降级备案项（勿重复报为阻断项，除非本轮新改动将其恶化为 P0/P1）\n"
-            + "\n".join(d_lines)
-            + "\n"
-        )
 
     desc_snippet = (meta.description or "").strip()
     if len(desc_snippet) > 1500:
