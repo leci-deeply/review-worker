@@ -970,6 +970,40 @@ class TestArbiterAndReviewPlanner(unittest.TestCase):
         self.assertEqual(parsed["summary"], "快速裁决完成")
         self.assertEqual(parsed["decisions"][0]["action"], "FIX")
 
+    def test_local_fixer_retries_transient_eof_once(self) -> None:
+        from mr_loop.local_fixer import run_local_fixer
+
+        cfg = LoopConfig(fixer="agy", reuse_fix_session=True)
+        meta = MrMeta(iid=505, title="EOF retry", source_branch="feat/r", target_branch="master", head_sha="1" * 40)
+        res = ReviewResult("FAIL", "1" * 40, "1 P2", [ReviewIssue("R1-1", "P2", "a.py", 1, "t", "d", "s")])
+
+        git_calls = [
+            subprocess.CompletedProcess(["git"], 0, "1" * 40 + "\n", ""),  # head_before
+            subprocess.CompletedProcess(["git"], 0, "1" * 40 + "\n", ""),  # cur_head on retry check
+            subprocess.CompletedProcess(["git"], 0, "", ""),  # status --porcelain clean on retry check
+            subprocess.CompletedProcess(["git"], 0, "feat/r\n", ""),  # branch --show-current
+            subprocess.CompletedProcess(["git"], 0, "", ""),  # status --porcelain post-fix
+            subprocess.CompletedProcess(["git"], 0, "2" * 40 + "\n", ""),  # head_after
+            subprocess.CompletedProcess(["git"], 0, "", ""),  # fetch origin
+            subprocess.CompletedProcess(["git"], 0, "2" * 40 + "\n", ""),  # rev-parse origin/feat/r
+        ]
+        agy_calls = [
+            subprocess.CompletedProcess(["agy"], 1, "", 'error: Eligibility check failed: Post "...": EOF'),
+            subprocess.CompletedProcess(["agy"], 0, json.dumps({"conversation_id": "conv-505", "response": "done"}), ""),
+        ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with (
+                patch("mr_loop.local_fixer._git", side_effect=git_calls),
+                patch("mr_loop.local_fixer.time.sleep"),
+                patch("mr_loop.local_fixer.subprocess.run", side_effect=agy_calls),
+            ):
+                outcome, _prompt = run_local_fixer(cfg, meta, 1, Path(tmp), "1" * 40, res)
+
+        self.assertTrue(outcome.made_commit)
+        self.assertEqual(outcome.head_sha_after, "2" * 40)
+        self.assertEqual(outcome.session_id, "conv-505")
+
 
 if __name__ == "__main__":
     unittest.main()
