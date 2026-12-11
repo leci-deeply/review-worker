@@ -594,5 +594,84 @@ class TestWebServerAndFeishu(unittest.TestCase):
         self.assertIn("【MR 审查通过】!101", format_mr_notification(st_pass))
 
 
+class TestSSHDetachedAutoReconnect(unittest.TestCase):
+    def test_ssh_review_survives_vpn_disconnect_and_reconnects(self) -> None:
+        cfg = LoopConfig(
+            review_mode="ssh",
+            remote_host="remote-box",
+            remote_workdir="/srv/work",
+            remote_repo_dir="/srv/work/repo",
+            remote_reviews_root="/srv/work/reviews",
+            review_timeout=60,
+        )
+        client = SSHReviewClient(cfg)
+        client._POLL_INTERVAL_SECONDS = 0.0
+        client._RETRY_BACKOFFS = (0.0, 0.0)
+
+        meta = MrMeta(iid=202, title="SSH resilience", source_branch="feat/x", target_branch="master", head_sha="a" * 40)
+        sync = SyncResult("/srv/work/reviews/mr-202", "/srv/work/reviews/mr-202", "/srv/work/reviews/mr-202/repo", "a" * 40, "0" * 40, "a" * 40)
+        result_json = json.dumps(
+            {
+                "verdict": "PASS",
+                "reviewed_sha": "a" * 40,
+                "summary": "断网重连后正常拿到终审结果",
+                "issues": [],
+                "checks_run": ["unit"],
+                "blocked_reason": "",
+            },
+            ensure_ascii=False,
+        )
+
+        # Simulate:
+        # 1. Launch fails once with 255 (VPN blip), succeeds on retry (idempotent)
+        # 2. Poll 1 returns partial chunk + alive=True
+        # 3. Poll 2 fails with exit 255 (VPN switched!)
+        # 4. Poll 3 raises TimeoutExpired (still reconnecting)
+        # 5. Poll 4 reconnects, delivers remaining line + exit_code=0
+        # 6. `cat result.json` fails once with 255, succeeds on retry
+        responses = [
+            subprocess.CompletedProcess(["ssh"], 255, "", "Connection reset"),
+            subprocess.CompletedProcess(["ssh"], 0, "STARTED 12345\n", ""),
+            subprocess.CompletedProcess(
+                ["ssh"],
+                0,
+                json.dumps({"alive": True, "exit_code": None, "offset": 10, "has_more": False, "chunk": "line1\npart"}),
+                "",
+            ),
+            subprocess.CompletedProcess(["ssh"], 255, "", "Broken pipe"),
+            subprocess.TimeoutExpired(["ssh"], 30),
+            subprocess.CompletedProcess(
+                ["ssh"],
+                0,
+                json.dumps({"alive": False, "exit_code": 0, "offset": 25, "has_more": False, "chunk": "-two\nline3\n"}),
+                "",
+            ),
+            subprocess.CompletedProcess(["ssh"], 255, "", "Connection closed"),
+            subprocess.CompletedProcess(["ssh"], 0, result_json, ""),
+        ]
+        call_idx = {"i": 0}
+
+        def fake_run(*_args, **_kwargs):
+            item = responses[call_idx["i"]]
+            call_idx["i"] += 1
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+        streamed: list[str] = []
+        with patch("mr_loop.reviewer.subprocess.run", side_effect=fake_run):
+            res, raw_log, _remote_path = client.run_cx_review(meta, 1, sync, on_output_line=streamed.append)
+
+        self.assertEqual(res.verdict, "PASS")
+        self.assertEqual(res.reviewed_sha, "a" * 40)
+        self.assertIn("line1", streamed)
+        self.assertIn("part-two", streamed)
+        self.assertIn("line3", streamed)
+        self.assertTrue(any("自动重连中" in line for line in streamed))
+        self.assertTrue(any("已重新连上" in line for line in streamed))
+        self.assertIn("exit=0", raw_log)
+        self.assertEqual(call_idx["i"], len(responses))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -844,8 +844,75 @@ print(json.dumps({
 """
 
 
+_REMOTE_POLL_JOB_SCRIPT = r"""
+import json, os, sys
+from pathlib import Path
+
+pid_file = Path(sys.argv[1])
+exit_file = Path(sys.argv[2])
+log_file = Path(sys.argv[3])
+offset = max(0, int(sys.argv[4]))
+max_bytes = max(1024, int(sys.argv[5]))
+
+def read_exit():
+    if not exit_file.is_file():
+        return None
+    raw = exit_file.read_text(encoding="utf-8", errors="replace").strip()
+    try:
+        return int(raw)
+    except ValueError:
+        return None
+
+def is_alive():
+    if not pid_file.is_file():
+        return False
+    raw = pid_file.read_text(encoding="utf-8", errors="replace").strip()
+    if not raw.isdigit():
+        return False
+    pid = int(raw)
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+exit_code = read_exit()
+alive = False if exit_code is not None else is_alive()
+if exit_code is None and not alive:
+    exit_code = read_exit()
+
+chunk = ""
+new_offset = offset
+has_more = False
+if log_file.is_file():
+    size = log_file.stat().st_size
+    if offset < size:
+        with open(log_file, "rb") as f:
+            f.seek(offset)
+            data = f.read(max_bytes)
+        new_offset = offset + len(data)
+        has_more = new_offset < size
+        chunk = data.decode("utf-8", errors="replace")
+    else:
+        new_offset = size
+
+print(json.dumps({
+    "alive": alive,
+    "exit_code": exit_code,
+    "offset": new_offset,
+    "has_more": has_more,
+    "chunk": chunk,
+}, ensure_ascii=False))
+"""
+
+
 class SSHReviewClient:
-    """Runs MR metadata lookup, worktree sync, and ephemeral Codex over SSH on a remote host."""
+    """Runs MR metadata lookup, worktree sync, and detached auto-reconnecting Codex over SSH."""
+
+    _POLL_INTERVAL_SECONDS = 4.0
+    _RETRY_BACKOFFS = (2.0, 4.0, 6.0, 10.0)
 
     def __init__(self, config: LoopConfig):
         self.config = config
@@ -866,21 +933,53 @@ class SSHReviewClient:
             self.config.remote_host,
         ]
 
+    def _run_ssh_cmd(
+        self,
+        remote_cmd: str,
+        *,
+        input_text: str | None = None,
+        timeout: int | None = None,
+        retries: int = 4,
+    ) -> subprocess.CompletedProcess[str]:
+        effective_timeout = timeout or self.config.ssh_timeout
+        last_proc: subprocess.CompletedProcess[str] | None = None
+        for attempt in range(retries + 1):
+            try:
+                proc = subprocess.run(
+                    self._ssh_base_cmd() + [remote_cmd],
+                    input=input_text,
+                    text=True,
+                    capture_output=True,
+                    timeout=effective_timeout,
+                )
+            except subprocess.TimeoutExpired as exc:
+                if attempt < retries:
+                    time.sleep(self._RETRY_BACKOFFS[min(attempt, len(self._RETRY_BACKOFFS) - 1)])
+                    continue
+                raise ReviewerError(
+                    f"SSH 连接远端主机 {self.config.remote_host} 超时（重试 {retries + 1} 次仍未恢复）"
+                ) from exc
+
+            # Exit 255 = OpenSSH transport / network disconnect (e.g. VPN switch)
+            if proc.returncode == 255 and attempt < retries:
+                last_proc = proc
+                time.sleep(self._RETRY_BACKOFFS[min(attempt, len(self._RETRY_BACKOFFS) - 1)])
+                continue
+            return proc
+
+        assert last_proc is not None
+        return last_proc
+
     def _run_remote_python(
         self,
         script: str,
         args: list[str],
         *,
         timeout: int | None = None,
+        retries: int = 4,
     ) -> subprocess.CompletedProcess[str]:
         remote_cmd = "python3 - " + " ".join(shlex.quote(a) for a in args)
-        return subprocess.run(
-            self._ssh_base_cmd() + [remote_cmd],
-            input=script,
-            text=True,
-            capture_output=True,
-            timeout=timeout or self.config.ssh_timeout,
-        )
+        return self._run_ssh_cmd(remote_cmd, input_text=script, timeout=timeout, retries=retries)
 
     def fetch_mr_meta(self, iid: int) -> MrMeta:
         res = self._run_remote_python(
@@ -999,9 +1098,14 @@ class SSHReviewClient:
         ).decode("ascii")
 
         round_prefix = f"round-{round_num}-{artifact_tag}" if artifact_tag else f"round-{round_num}"
+        job_prefix = f"{round_prefix}-{int(time.time())}-{os.getpid()}"
         schema_remote = f"{sync.artifacts_dir}/review-schema.json"
         result_remote = f"{sync.artifacts_dir}/{round_prefix}-result.json"
         prompt_remote = f"{sync.artifacts_dir}/{round_prefix}-prompt.md"
+        runner_remote = f"{sync.artifacts_dir}/{job_prefix}-run.sh"
+        pid_remote = f"{sync.artifacts_dir}/{job_prefix}.pid"
+        exit_remote = f"{sync.artifacts_dir}/{job_prefix}.exit"
+        log_remote = f"{sync.artifacts_dir}/{job_prefix}.log"
 
         effective_effort = effort_override or self.config.review_effort
         codex_args = [
@@ -1032,92 +1136,205 @@ class SSHReviewClient:
         schema_q = shlex.quote(schema_remote)
         result_q = shlex.quote(result_remote)
         prompt_q = shlex.quote(prompt_remote)
+        runner_q = shlex.quote(runner_remote)
+        pid_q = shlex.quote(pid_remote)
+        exit_q = shlex.quote(exit_remote)
+        log_q = shlex.quote(log_remote)
 
-        shell_lines = [
-            "set -euo pipefail",
+        runner_lines = [
+            "#!/usr/bin/env bash",
+            "set -uo pipefail",
             'export PATH="$HOME/.local/bin:$PATH"',
-            f"mkdir -p {artifacts_dir_q}",
-            f"printf '%s' {shlex.quote(schema_b64)} | base64 -d > {schema_q}",
-            f"cat > {prompt_q}",
+            f"echo $$ > {pid_q}",
+            f"rm -f {exit_q} {shlex.quote(exit_remote + '.tmp')} {result_q}",
+            f": > {log_q}",
             f"cd {workdir_q}",
         ]
         if self.config.remote_proxy:
             proxy_q = shlex.quote(self.config.remote_proxy)
-            shell_lines.append(f"export http_proxy={proxy_q}")
-            shell_lines.append(f"export https_proxy={proxy_q}")
-        shell_lines.extend(
+            runner_lines.append(f"export http_proxy={proxy_q}")
+            runner_lines.append(f"export https_proxy={proxy_q}")
+        runner_lines.extend(
             [
                 f"CODEX_BIN={codex_bin_q}",
                 'if [ ! -x "$CODEX_BIN" ]; then CODEX_BIN="codex"; fi',
-                f'"$CODEX_BIN" {codex_args_str} < {prompt_q}',
+                "set +e",
+                f'"$CODEX_BIN" {codex_args_str} < {prompt_q} > {log_q} 2>&1',
+                "rc=$?",
+                f"printf '%s\\n' \"$rc\" > {shlex.quote(exit_remote + '.tmp')}",
+                f"mv -f {shlex.quote(exit_remote + '.tmp')} {exit_q}",
             ]
         )
-        remote_shell = "\n".join(shell_lines)
+        runner_b64 = base64.b64encode(("\n".join(runner_lines) + "\n").encode("utf-8")).decode("ascii")
 
-        t0 = time.monotonic()
-        output_lines: list[str] = []
-        timed_out = {"flag": False}
-
-        proc = subprocess.Popen(
-            self._ssh_base_cmd() + [remote_shell],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            errors="replace",
-            bufsize=1,
+        # Detached idempotent launcher: survives local SSH disconnect / VPN switches
+        launch_shell = "\n".join(
+            [
+                "set -euo pipefail",
+                f"mkdir -p {artifacts_dir_q}",
+                f"if [ -f {exit_q} ]; then echo ALREADY_DONE; exit 0; fi",
+                f"if [ -f {pid_q} ]; then",
+                f"  OLD_PID=$(cat {pid_q} 2>/dev/null || true)",
+                '  if [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null; then',
+                '    echo "ALREADY_RUNNING $OLD_PID"',
+                "    exit 0",
+                "  fi",
+                "fi",
+                f"printf '%s' {shlex.quote(schema_b64)} | base64 -d > {schema_q}",
+                f"cat > {prompt_q}",
+                f"printf '%s' {shlex.quote(runner_b64)} | base64 -d > {runner_q}",
+                f"chmod +x {runner_q}",
+                "if command -v setsid >/dev/null 2>&1; then",
+                f"  nohup setsid bash {runner_q} </dev/null >/dev/null 2>&1 &",
+                "else",
+                f"  nohup bash {runner_q} </dev/null >/dev/null 2>&1 &",
+                "fi",
+                "for _i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do",
+                f"  if [ -f {pid_q} ] || [ -f {exit_q} ]; then break; fi",
+                "  sleep 0.1",
+                "done",
+                f"echo STARTED $(cat {pid_q} 2>/dev/null || echo 0)",
+            ]
         )
 
-        def _kill() -> None:
-            timed_out["flag"] = True
-            try:
-                proc.kill()
-            except OSError:
-                pass
-
-        timer = threading.Timer(self.config.review_timeout, _kill)
-        timer.daemon = True
-        timer.start()
-        try:
-            assert proc.stdin is not None and proc.stdout is not None
-            try:
-                proc.stdin.write(prompt)
-                proc.stdin.close()
-            except BrokenPipeError:
-                pass
-            for raw_line in proc.stdout:
-                line = raw_line.rstrip("\r\n")
-                output_lines.append(line)
-                if on_output_line:
-                    try:
-                        on_output_line(line)
-                    except Exception:
-                        pass
-            proc.wait()
-        finally:
-            timer.cancel()
-
-        if timed_out["flag"]:
+        t0 = time.monotonic()
+        launch_proc = self._run_ssh_cmd(
+            launch_shell,
+            input_text=prompt,
+            timeout=max(self.config.ssh_timeout, 60),
+            retries=4,
+        )
+        if launch_proc.returncode != 0:
             raise ReviewerError(
-                f"远端 Codex review 超时（>{self.config.review_timeout}s），MR !{meta.iid} R{round_num}"
+                f"远端 Codex review 启动失败 (exit {launch_proc.returncode}): "
+                f"{launch_proc.stderr.strip() or launch_proc.stdout.strip()}"
             )
+
+        output_lines: list[str] = []
+        partial_line = ""
+        log_offset = 0
+        exit_code: int | None = None
+        disconnected = False
+        disconnect_attempts = 0
+        missing_proc_grace = 0
+
+        def _emit_line(line: str) -> None:
+            output_lines.append(line)
+            if on_output_line:
+                try:
+                    on_output_line(line)
+                except Exception:
+                    pass
+
+        def _consume_chunk(chunk: str) -> None:
+            nonlocal partial_line
+            if not chunk:
+                return
+            combined_chunk = partial_line + chunk
+            parts = combined_chunk.splitlines(keepends=True)
+            partial_line = ""
+            for part in parts:
+                if part.endswith("\n") or part.endswith("\r"):
+                    _emit_line(part.rstrip("\r\n"))
+                else:
+                    partial_line = part
+
+        while True:
+            elapsed = time.monotonic() - t0
+            if elapsed > self.config.review_timeout:
+                try:
+                    kill_cmd = (
+                        f"if [ -f {pid_q} ]; then "
+                        f"P=$(cat {pid_q} 2>/dev/null || true); "
+                        f'[ -n "$P" ] && (kill -TERM -- -"$P" 2>/dev/null || kill -TERM "$P" 2>/dev/null || true); '
+                        f"fi"
+                    )
+                    self._run_ssh_cmd(kill_cmd, timeout=15, retries=0)
+                except Exception:
+                    pass
+                raise ReviewerError(
+                    f"远端 Codex review 超时（>{self.config.review_timeout}s），MR !{meta.iid} R{round_num}"
+                )
+
+            try:
+                poll_proc = self._run_remote_python(
+                    _REMOTE_POLL_JOB_SCRIPT,
+                    [pid_remote, exit_remote, log_remote, str(log_offset), "131072"],
+                    timeout=min(max(self.config.ssh_timeout, 30), 60),
+                    retries=0,
+                )
+            except ReviewerError:
+                poll_proc = None
+
+            if poll_proc is None or poll_proc.returncode == 255:
+                disconnect_attempts += 1
+                if not disconnected:
+                    disconnected = True
+                    _emit_line(
+                        f"[mr-loop] SSH 连接波动（可能是切换 VPN/网络），远端任务仍在 {self.config.remote_host} 后台运行，自动重连中..."
+                    )
+                backoff = self._RETRY_BACKOFFS[min(disconnect_attempts - 1, len(self._RETRY_BACKOFFS) - 1)]
+                time.sleep(backoff)
+                continue
+
+            if poll_proc.returncode != 0:
+                raise ReviewerError(
+                    f"轮询远端 Codex 状态失败 (exit {poll_proc.returncode}): "
+                    f"{poll_proc.stderr.strip() or poll_proc.stdout.strip()}"
+                )
+
+            try:
+                poll_data = json.loads(poll_proc.stdout)
+            except json.JSONDecodeError as exc:
+                raise ReviewerError(f"远端轮询返回非法 JSON: {poll_proc.stdout[:300]}") from exc
+
+            if disconnected:
+                disconnected = False
+                disconnect_attempts = 0
+                _emit_line(f"[mr-loop] SSH 已重新连上 {self.config.remote_host}，继续同步远端 Codex 进度。")
+
+            chunk = str(poll_data.get("chunk") or "")
+            log_offset = int(poll_data.get("offset", log_offset))
+            has_more = bool(poll_data.get("has_more", False))
+            _consume_chunk(chunk)
+
+            if poll_data.get("exit_code") is not None:
+                exit_code = int(poll_data["exit_code"])
+                if has_more:
+                    continue
+                break
+
+            if not poll_data.get("alive", False):
+                missing_proc_grace += 1
+                if missing_proc_grace >= 2:
+                    raise ReviewerError(
+                        f"远端 Codex 后台进程异常消失且未写入退出码（MR !{meta.iid} R{round_num}，可能被系统终止或远端重启）"
+                    )
+                time.sleep(min(2.0, self._POLL_INTERVAL_SECONDS))
+                continue
+
+            missing_proc_grace = 0
+            if not has_more:
+                time.sleep(self._POLL_INTERVAL_SECONDS)
+
+        if partial_line:
+            _emit_line(partial_line.rstrip("\r\n"))
 
         elapsed = time.monotonic() - t0
         combined = "\n".join(output_lines)
         raw_log = (
             f"=== Remote ({self.config.remote_host}) Codex review MR !{meta.iid} Round {round_num} "
-            f"({elapsed:.1f}s, exit={proc.returncode}) ===\n{combined}\n"
+            f"({elapsed:.1f}s, exit={exit_code}) ===\n{combined}\n"
         )
-        if proc.returncode != 0:
+        if exit_code != 0:
             raise ReviewerError(
-                f"远端 Codex review 执行失败 (exit {proc.returncode})。输出尾部: {combined.strip()[-500:]}"
+                f"远端 Codex review 执行失败 (exit {exit_code})。输出尾部: {combined.strip()[-500:]}"
             )
 
-        read_proc = subprocess.run(
-            self._ssh_base_cmd() + [f"cat {result_q}"],
-            text=True,
-            capture_output=True,
+        read_proc = self._run_ssh_cmd(
+            f"cat {result_q}",
             timeout=self.config.ssh_timeout,
+            retries=4,
         )
         if read_proc.returncode != 0 or not read_proc.stdout.strip():
             raise ReviewerError(f"无法读取远端 review 结果文件 {result_remote}: {read_proc.stderr.strip()}")
@@ -1132,10 +1349,11 @@ class SSHReviewClient:
 
     def write_review_markdown(self, remote_path: str, content: str) -> None:
         b64 = base64.b64encode(content.encode("utf-8")).decode("ascii")
-        cmd = self._ssh_base_cmd() + [
-            f"printf '%s' {shlex.quote(b64)} | base64 -d > {shlex.quote(remote_path)}"
-        ]
-        subprocess.run(cmd, text=True, capture_output=True, timeout=self.config.ssh_timeout)
+        self._run_ssh_cmd(
+            f"printf '%s' {shlex.quote(b64)} | base64 -d > {shlex.quote(remote_path)}",
+            timeout=self.config.ssh_timeout,
+            retries=3,
+        )
 
 
 def create_review_client(config: LoopConfig) -> LocalReviewClient | SSHReviewClient:
