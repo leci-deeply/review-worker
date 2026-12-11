@@ -1,0 +1,16 @@
+# Local private runtime config & state (never commit)
+config.json
+state/
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+dist/
+build/
+
+# OS / editor noise
+.DS_Store
+.vscode/
+.idea/

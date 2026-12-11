@@ -1,0 +1,263 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MR 审查工作台</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <div class="shell">
+    <!-- Top Header: Brand + Inline MR Link Launcher -->
+    <header class="topbar">
+      <div class="topbar-brand">
+        <button id="btn-menu" type="button" class="icon-btn mobile-only" aria-label="展开任务列表">☰</button>
+        <span class="conn-dot" id="sse-dot" aria-hidden="true"></span>
+        <span class="brand-title">MR 审查工作台</span>
+        <span class="sr-only" id="sse-status" role="status">连接中</span>
+      </div>
+
+      <form id="launch-form" class="launch-form" novalidate>
+        <label class="sr-only" for="mr-link-input">GitLab MR 链接或编号</label>
+        <input
+          id="mr-link-input"
+          name="mr_link"
+          type="text"
+          class="control-input"
+          placeholder="输入 GitLab MR 链接或编号（支持多个，空格分隔）"
+          autocomplete="off"
+          aria-describedby="launch-error"
+        >
+        <button id="btn-launch-dry" type="button" class="btn btn-secondary">仅预检</button>
+        <button id="btn-launch-start" type="submit" class="btn btn-primary">启动审查</button>
+        <button id="btn-pick-gitlab" type="button" class="btn btn-secondary">从 GitLab 选择</button>
+        <button id="btn-settings" type="button" class="icon-btn" aria-label="默认设置" title="默认设置">⚙</button>
+      </form>
+    </header>
+    <div id="launch-error" class="launch-error" role="alert" hidden></div>
+
+    <!-- Main 2-Column Body -->
+    <div class="body-grid">
+      <!-- Left Rail: Tracked MR Tasks Only -->
+      <aside id="sidebar" class="sidebar" aria-label="审查任务列表">
+        <div class="sidebar-top">
+          <div class="filter-tabs" id="status-filters" role="tablist" aria-label="按状态筛选">
+            <button type="button" class="tab-btn active" data-filter="all" role="tab" aria-selected="true">全部 <span id="cnt-all">0</span></button>
+            <button type="button" class="tab-btn" data-filter="running" role="tab" aria-selected="false">运行中 <span id="cnt-running">0</span></button>
+            <button type="button" class="tab-btn" data-filter="attention" role="tab" aria-selected="false">需介入 <span id="cnt-attention">0</span></button>
+            <button type="button" class="tab-btn" data-filter="passed" role="tab" aria-selected="false">已通过 <span id="cnt-passed">0</span></button>
+          </div>
+          <label class="sr-only" for="task-search">筛选任务</label>
+          <input id="task-search" type="search" class="control-input search-field" placeholder="筛选 MR 号、标题或分支">
+        </div>
+
+        <div id="task-list" class="task-list">
+          <p class="list-empty">暂无任务，请在上方输入 MR 链接。</p>
+        </div>
+      </aside>
+
+      <!-- Right Stage: Active MR Pipeline + Relay Stream + Composer -->
+      <main class="stage" aria-label="MR 详情与执行流">
+        <div id="empty-note" class="empty-note" hidden>在上方输入 MR 链接后启动审查。</div>
+
+        <!-- Active MR Detail Workspace -->
+        <section id="detail-view" class="detail-view" hidden>
+          <header class="detail-head">
+            <div class="detail-head-top">
+              <div class="detail-ident">
+                <span id="detail-status" class="badge badge-idle">已停止</span>
+                <a id="detail-iid" class="detail-iid" href="#" target="_blank" rel="noopener">!0</a>
+                <h1 id="detail-title" class="detail-title"></h1>
+              </div>
+              <div class="detail-actions">
+                <button id="btn-run-loop" type="button" class="btn btn-primary">继续审查</button>
+                <button id="btn-stop-loop" type="button" class="btn btn-danger" hidden>停止</button>
+                <button id="btn-copy-cli" type="button" class="btn btn-secondary">复制终端命令</button>
+                <button id="btn-toggle-log" type="button" class="btn btn-secondary">隐藏日志</button>
+              </div>
+            </div>
+
+            <div class="detail-meta">
+              <span id="detail-branch" class="meta-item">-</span>
+              <span id="detail-sha" class="meta-item mono">-</span>
+              <span id="detail-round" class="meta-item">-</span>
+              <span id="detail-session" class="meta-item mono" hidden>-</span>
+              <span id="detail-counts" class="meta-counts" hidden></span>
+            </div>
+
+            <ol id="pipeline-nodes" class="pipeline-nodes" aria-label="任务节点"></ol>
+          </header>
+
+          <!-- Side-by-Side Split: Left Session + Composer | Right Codex Logs -->
+          <div id="workspace-split" class="workspace-split">
+            <div class="session-pane" aria-label="会话与接力流">
+              <div id="relay-feed" class="relay-feed"></div>
+
+              <footer class="composer-area">
+                <p id="composer-error" class="field-error" role="alert" hidden></p>
+                <form id="composer-form" class="composer-box">
+                  <label class="sr-only" for="composer-input">向本机修复会话发送指令</label>
+                  <textarea
+                    id="composer-input"
+                    rows="2"
+                    class="composer-textarea"
+                    placeholder="输入补充修改、口径拍板或代码追问（Enter 发送，Shift+Enter 换行）"
+                  ></textarea>
+                  <div class="composer-foot">
+                    <div class="fixer-group" id="fixer-pills" role="group" aria-label="修复工具">
+                      <button type="button" class="fixer-btn active" data-fixer="agy">agy</button>
+                      <button type="button" class="fixer-btn" data-fixer="claude">claude</button>
+                      <button type="button" class="fixer-btn" data-fixer="codex">codex</button>
+                    </div>
+                    <div class="composer-actions">
+                      <button id="btn-carry-fill" type="button" class="btn btn-secondary" hidden>带入输入框</button>
+                      <button id="btn-carry-run" type="button" class="btn btn-secondary" hidden>一键修复并复审</button>
+                      <button id="btn-composer-send" type="submit" class="btn btn-primary">发送</button>
+                    </div>
+                  </div>
+                </form>
+              </footer>
+            </div>
+
+            <aside id="codex-pane" class="codex-pane" aria-label="Codex 实时日志">
+              <div class="codex-pane-head">
+                <div class="codex-pane-title-wrap">
+                  <span class="codex-pane-title" id="codex-pane-title">Codex 日志</span>
+                  <div class="codex-tabs" id="codex-log-tabs" role="tablist">
+                    <button type="button" class="codex-tab active" data-log-kind="codex" role="tab" aria-selected="true">Codex</button>
+                    <button type="button" class="codex-tab" data-log-kind="orchestrator" role="tab" aria-selected="false">调度</button>
+                  </div>
+                </div>
+                <button id="btn-log-refresh" type="button" class="codex-head-btn">刷新</button>
+              </div>
+              <pre id="codex-log-pre" class="codex-log-pre">等待日志输出…</pre>
+            </aside>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- L02 Dialog: Pick from GitLab Opened MRs -->
+  <dialog id="gitlab-dialog" class="dialog dialog-form" aria-labelledby="gitlab-dialog-title">
+    <div class="dialog-shell">
+      <header class="dialog-head">
+        <h2 id="gitlab-dialog-title">从 GitLab 选择 MR</h2>
+        <button type="button" id="btn-gitlab-close" class="icon-btn" aria-label="关闭">✕</button>
+      </header>
+      <div class="dialog-body">
+        <div class="picker-toolbar">
+          <input id="picker-search" type="search" class="control-input" placeholder="搜索 MR 号、标题或分支">
+          <input id="picker-author" type="text" class="control-input" placeholder="作者用户名（留空看全部）" aria-label="按作者筛选">
+          <button id="btn-picker-refresh" type="button" class="btn btn-secondary">刷新</button>
+        </div>
+        <p id="picker-error" class="field-error" role="alert" hidden></p>
+        <div id="picker-list" class="picker-list"></div>
+      </div>
+      <footer class="dialog-foot">
+        <span id="picker-selected-info" class="picker-info">已选 0 条</span>
+        <div class="dialog-foot-actions">
+          <button type="button" id="btn-gitlab-cancel" class="btn btn-secondary">取消</button>
+          <button type="button" id="btn-gitlab-confirm" class="btn btn-primary" disabled>启动所选 MR</button>
+        </div>
+      </footer>
+    </div>
+  </dialog>
+
+  <!-- L01 Short Dialog: Settings -->
+  <dialog id="settings-dialog" class="dialog dialog-short" aria-labelledby="settings-dialog-title">
+    <form id="settings-form" class="dialog-shell" novalidate>
+      <header class="dialog-head">
+        <h2 id="settings-dialog-title">默认设置</h2>
+        <button type="button" id="btn-settings-close" class="icon-btn" aria-label="关闭">✕</button>
+      </header>
+      <div class="dialog-body">
+        <div class="field-two-col">
+          <div class="form-field">
+            <label class="field-label" for="set-review-mode">审查运行模式</label>
+            <select id="set-review-mode" name="review_mode" class="control-select">
+              <option value="local">local（单机：本机/同服务器跑 Codex）</option>
+              <option value="ssh">ssh（跨机：通过 SSH 在远端跑 Codex）</option>
+            </select>
+          </div>
+          <div class="form-field">
+            <label class="field-label" for="set-default-author">GitLab 默认作者过滤</label>
+            <input id="set-default-author" name="default_author" type="text" class="control-input" placeholder="留空显示全部作者">
+          </div>
+        </div>
+        <div class="field-two-col">
+          <div class="form-field">
+            <label class="field-label" for="set-fixer">自动修复工具</label>
+            <select id="set-fixer" name="fixer" class="control-select">
+              <option value="agy">agy</option>
+              <option value="claude">claude</option>
+              <option value="codex">codex</option>
+              <option value="cz">claude（自定义 settings）</option>
+            </select>
+          </div>
+          <div class="form-field">
+            <label class="field-label" for="set-fixer-effort">修复推理强度</label>
+            <select id="set-fixer-effort" name="fixer_effort" class="control-select">
+              <option value="medium">medium（推荐，更快）</option>
+              <option value="high">high（深度高，较慢）</option>
+              <option value="low">low（最快）</option>
+            </select>
+          </div>
+        </div>
+        <div class="field-two-col">
+          <div class="form-field">
+            <label class="field-label" for="set-workers">并行 MR 上限</label>
+            <input id="set-workers" name="max_workers" type="number" min="1" max="8" class="control-input">
+          </div>
+          <div class="form-field">
+            <label class="field-label" for="set-rounds">最大循环轮次</label>
+            <input id="set-rounds" name="max_rounds" type="number" min="1" max="15" class="control-input">
+          </div>
+        </div>
+        <div class="field-two-col">
+          <div class="form-field">
+            <label class="field-label" for="set-sandbox">Codex 审查沙箱</label>
+            <select id="set-sandbox" name="review_sandbox" class="control-select">
+              <option value="read-only">read-only（只读）</option>
+              <option value="workspace-write">workspace-write（允许写隔离目录）</option>
+            </select>
+          </div>
+          <div class="form-field">
+            <label class="field-label" for="set-review-effort">Codex 推理强度</label>
+            <select id="set-review-effort" name="review_effort" class="control-select">
+              <option value="medium">medium（推荐，快 2-3 倍）</option>
+              <option value="high">high（最慢，深度最高）</option>
+              <option value="low">low（最快，轻量）</option>
+            </select>
+          </div>
+        </div>
+        <div class="form-checks">
+          <label class="check-row">
+            <input name="reuse_fix_session" type="checkbox">
+            <span>同一 MR 复用本机专属修复会话</span>
+          </label>
+          <label class="check-row">
+            <input name="unsafe_skip_permissions" type="checkbox">
+            <span>自动跳过本机工具权限确认</span>
+          </label>
+          <label class="check-row">
+            <input name="feishu_notify_enabled" type="checkbox">
+            <span>审查结束时发送飞书通知（通过 / 需介入 / 达上限 / 异常）</span>
+          </label>
+        </div>
+        <p id="settings-error" class="field-error" role="alert" hidden></p>
+      </div>
+      <footer class="dialog-foot">
+        <button type="button" id="btn-test-feishu" class="btn btn-secondary">发飞书测试</button>
+        <div class="dialog-foot-actions">
+          <button type="button" id="btn-settings-cancel" class="btn btn-secondary">取消</button>
+          <button id="btn-settings-save" type="submit" class="btn btn-primary">保存</button>
+        </div>
+      </footer>
+    </form>
+  </dialog>
+
+  <div id="toast" class="toast" role="status" hidden></div>
+</body>
+</html>

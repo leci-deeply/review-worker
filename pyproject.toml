@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mr-review-loop"
+version = "0.2.0"
+description = "Automated multi-MR code review & fix loop workbench (independent Codex reviewer <-> Claude/Codex/AGY fixer)"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+mr-loop = "mr_loop.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["mr_loop*"]
+
+[tool.setuptools.package-data]
+mr_loop = ["web/*"]
