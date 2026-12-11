@@ -305,6 +305,81 @@ html, body {
   box-shadow: 0 1px 2px rgba(37, 48, 71, 0.08);
 }
 
+.tab-merged-bar {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 10px;
+  color: var(--ui-success);
+  border-bottom: 1px dashed var(--ui-line);
+  border-radius: 7px 7px 4px 4px;
+}
+.tab-merged-bar.active {
+  border-bottom-color: transparent;
+  background: var(--ui-success-soft);
+  color: var(--ui-success);
+}
+.tab-merged-cnt {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: rgba(15, 138, 101, 0.12);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.task-card-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.task-merge-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  border: 1px solid var(--ui-line);
+  background: var(--ui-surface);
+  color: var(--ui-success);
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+  line-height: 1;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+.task-merge-btn:hover {
+  background: var(--ui-success);
+  border-color: var(--ui-success);
+  color: #ffffff;
+}
+.task-merge-btn.is-merged {
+  color: var(--ui-secondary);
+}
+.task-merge-btn.is-merged:hover {
+  background: var(--ui-brand);
+  border-color: var(--ui-brand);
+  color: #ffffff;
+}
+
+.btn-success-ghost {
+  background: var(--ui-success-soft);
+  color: var(--ui-success);
+  border-color: #b7dfd0;
+}
+.btn-success-ghost:hover {
+  background: var(--ui-success);
+  border-color: var(--ui-success);
+  color: #ffffff;
+}
+
 .search-field { width: 100%; }
 
 .task-list {

@@ -253,6 +253,8 @@ class MrRunState:
     deferred_issues: list[dict[str, Any]] = field(default_factory=list)
     last_full_high_sha: str = ""
     extra_full_audits_used: int = 0
+    merged: bool = False
+    merged_at: str = ""
     rounds: list[RoundRecord] = field(default_factory=list)
 
     def reset_nodes_for_round(self, keep_init_done: bool = False) -> None:

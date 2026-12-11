@@ -98,6 +98,8 @@
   }
 
   function matchesFilter(item, f) {
+    if (f === "merged") return !!item.merged;
+    if (item.merged) return false;
     if (f === "all") return true;
     if (f === "running") return item.is_active || ["RUNNING", "QUEUED"].includes(item.status);
     if (f === "attention") return ["BLOCKED", "MAX_ROUNDS", "FAILED"].includes(item.status);
@@ -106,16 +108,22 @@
   }
 
   function renderSidebar() {
-    let cRun = 0, cAtt = 0, cPass = 0;
+    let cAll = 0, cRun = 0, cAtt = 0, cPass = 0, cMerged = 0;
     for (const t of state.tasks) {
+      if (t.merged) {
+        cMerged++;
+        continue;
+      }
+      cAll++;
       if (t.is_active || ["RUNNING", "QUEUED"].includes(t.status)) cRun++;
       else if (["BLOCKED", "MAX_ROUNDS", "FAILED"].includes(t.status)) cAtt++;
       else if (t.status === "PASSED") cPass++;
     }
-    $("cnt-all").textContent = state.tasks.length;
+    $("cnt-all").textContent = cAll;
     $("cnt-running").textContent = cRun;
     $("cnt-attention").textContent = cAtt;
     $("cnt-passed").textContent = cPass;
+    $("cnt-merged").textContent = cMerged;
 
     const q = state.search.trim().toLowerCase();
     const list = state.tasks.filter((t) => {
@@ -126,26 +134,39 @@
 
     const container = $("task-list");
     if (!list.length) {
-      container.innerHTML = `<p class="list-empty">${state.tasks.length ? "当前筛选下无任务" : "暂无任务，请在上方输入 MR 链接。"}</p>`;
+      const emptyMsg =
+        state.filter === "merged"
+          ? "暂无已合并归档的 MR"
+          : state.tasks.length
+            ? "当前筛选下无任务"
+            : "暂无任务，请在上方输入 MR 链接。";
+      container.innerHTML = `<p class="list-empty">${emptyMsg}</p>`;
       return;
     }
 
     container.innerHTML = list
       .map((t) => {
-        const si = statusInfo(t.status);
+        const si = t.merged ? { label: "已合并", cls: "badge-passed" } : statusInfo(t.status);
         const sel = t.mr_iid === state.selectedIid ? "selected" : "";
+        const isActive = t.is_active || ["RUNNING", "QUEUED"].includes(t.status);
+        const mergeBtn = isActive
+          ? ""
+          : `<button type="button" class="task-merge-btn ${t.merged ? "is-merged" : ""}" data-toggle-merged="${t.mr_iid}" data-next-merged="${t.merged ? "0" : "1"}" title="${t.merged ? "移回待处理列表" : "标记已合并（从当前列表隐藏）"}" aria-label="${t.merged ? "移回待处理列表" : "标记已合并"}">${t.merged ? "↩" : "✓"}</button>`;
         return `
-          <button type="button" class="task-card ${sel}" data-select-iid="${t.mr_iid}">
+          <div class="task-card ${sel}" role="button" tabindex="0" data-select-iid="${t.mr_iid}">
             <div class="task-card-top">
               <span class="task-id">!${t.mr_iid}</span>
-              <span class="badge ${si.cls}">${si.label}</span>
+              <div class="task-card-actions">
+                <span class="badge ${si.cls}">${si.label}</span>
+                ${mergeBtn}
+              </div>
             </div>
             <div class="task-title">${esc(t.title || `MR !${t.mr_iid}`)}</div>
             <div class="task-foot">
               <span>${esc(currentStepText(t))}</span>
               <span class="mono">${esc((t.current_sha || "").slice(0, 7))}</span>
             </div>
-          </button>`;
+          </div>`;
       })
       .join("");
   }
@@ -371,12 +392,17 @@
     $("empty-note").hidden = true;
     $("detail-view").hidden = false;
 
-    const si = statusInfo(d.status);
+    const si = d.merged ? { label: "已合并", cls: "badge-passed" } : statusInfo(d.status);
     const isActive = d.is_active || ["RUNNING", "QUEUED"].includes(d.status);
 
     const statusEl = $("detail-status");
     statusEl.textContent = si.label;
     statusEl.className = `badge ${si.cls}`;
+
+    const mergeBtn = $("btn-toggle-merged");
+    mergeBtn.hidden = isActive;
+    mergeBtn.textContent = d.merged ? "↩ 取消已合并" : "✓ 已合并";
+    mergeBtn.title = d.merged ? "移回待处理列表" : "标记为已合并并从当前列表移出";
 
     const iidEl = $("detail-iid");
     iidEl.textContent = `!${d.mr_iid}`;
@@ -472,7 +498,8 @@
       if (state.selectedIid) {
         await selectTask(state.selectedIid);
       } else if (state.tasks.length) {
-        await selectTask(state.tasks[0].mr_iid);
+        const firstActive = state.tasks.find((t) => !t.merged) || state.tasks[0];
+        await selectTask(firstActive.mr_iid);
       } else {
         renderStage();
       }
@@ -646,12 +673,61 @@
     state.search = e.target.value;
     renderSidebar();
   });
+  async function toggleMerged(iid, nextMerged) {
+    try {
+      const updated = await api(`/api/mrs/${iid}/merged`, {
+        method: "POST",
+        body: JSON.stringify({ merged: nextMerged }),
+      });
+      const idx = state.tasks.findIndex((t) => t.mr_iid === iid);
+      if (idx >= 0) state.tasks[idx] = { ...state.tasks[idx], merged: !!updated.merged, merged_at: updated.merged_at || "" };
+      if (state.selectedIid === iid && state.selectedDetail) {
+        state.selectedDetail = { ...state.selectedDetail, merged: !!updated.merged, merged_at: updated.merged_at || "" };
+      }
+      renderSidebar();
+      if (nextMerged && state.filter !== "merged" && state.selectedIid === iid) {
+        const nextVisible = state.tasks.find((t) => matchesFilter(t, state.filter));
+        if (nextVisible) {
+          await selectTask(nextVisible.mr_iid);
+        } else {
+          state.selectedIid = null;
+          state.selectedDetail = null;
+          renderStage();
+        }
+      } else {
+        renderStage();
+      }
+      showToast(nextMerged ? `已将 !${iid} 移入「已合并」` : `已将 !${iid} 移回列表`);
+    } catch (err) {
+      showToast(err.message);
+    }
+  }
+
   $("task-list").addEventListener("click", (e) => {
+    const mergeBtn = e.target.closest("[data-toggle-merged]");
+    if (mergeBtn) {
+      e.stopPropagation();
+      toggleMerged(Number(mergeBtn.dataset.toggleMerged), mergeBtn.dataset.nextMerged === "1");
+      return;
+    }
     const card = e.target.closest("[data-select-iid]");
     if (card) selectTask(Number(card.dataset.selectIid));
   });
+  $("task-list").addEventListener("keydown", (e) => {
+    if (e.key !== "Enter" && e.key !== " ") return;
+    if (e.target.closest("[data-toggle-merged]")) return;
+    const card = e.target.closest("[data-select-iid]");
+    if (card) {
+      e.preventDefault();
+      selectTask(Number(card.dataset.selectIid));
+    }
+  });
 
   // Detail actions
+  $("btn-toggle-merged").addEventListener("click", () => {
+    if (!state.selectedIid || !state.selectedDetail) return;
+    toggleMerged(state.selectedIid, !state.selectedDetail.merged);
+  });
   $("btn-run-loop").addEventListener("click", async () => {
     if (!state.selectedIid) return;
     const btn = $("btn-run-loop");

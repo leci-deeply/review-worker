@@ -595,6 +595,19 @@ class TestWebServerAndFeishu(unittest.TestCase):
             self.assertEqual(len(picker["items"]), 1)
             self.assertEqual(picker["items"][0]["mr_iid"], 101)
 
+            # Mark MR as merged archives it out of active counts into merged count
+            st_demo = MrRunState(mr_iid=101, title="demo", status="PASSED")
+            st_demo.save(cfg.runs_path)
+            self.assertEqual(mgr.list_unified_mrs()["counts"]["total"], 1)
+            self.assertEqual(mgr.list_unified_mrs()["counts"]["merged"], 0)
+            mgr.set_mr_merged(101, True)
+            after_merge = mgr.list_unified_mrs()
+            self.assertEqual(after_merge["counts"]["total"], 0)
+            self.assertEqual(after_merge["counts"]["merged"], 1)
+            mgr.set_mr_merged(101, False)
+            self.assertEqual(mgr.list_unified_mrs()["counts"]["total"], 1)
+            self.assertEqual(mgr.list_unified_mrs()["counts"]["merged"], 0)
+
         st_pass = MrRunState(
             mr_iid=101,
             title="Hide PDF preview",

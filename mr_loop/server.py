@@ -280,8 +280,12 @@ class WorkbenchManager:
             key=lambda x: (1 if x.get("is_active") else 0, x.get("updated_at") or "", x["mr_iid"]),
             reverse=True,
         )
-        counts = {"total": len(items), "running": 0, "passed": 0, "attention": 0, "unstarted": 0}
+        counts = {"total": 0, "running": 0, "passed": 0, "attention": 0, "unstarted": 0, "merged": 0}
         for it in items:
+            if it.get("merged"):
+                counts["merged"] += 1
+                continue
+            counts["total"] += 1
             s = it["status"]
             if s in ("RUNNING", "QUEUED"):
                 counts["running"] += 1
@@ -490,6 +494,8 @@ class WorkbenchManager:
                 st.phase = "INIT"
                 st.stop_reason = ""
                 st.fixer_tool = run_cfg.fixer
+                st.merged = False
+                st.merged_at = ""
             else:
                 st = MrRunState(
                     mr_iid=iid,
@@ -622,6 +628,21 @@ class WorkbenchManager:
             msg = f"请修复此前被降级的问题：{file} {title}".strip()
 
         return self.send_user_message(iid, msg, fixer=fixer)
+
+    def set_mr_merged(self, iid: int, merged: bool) -> dict[str, Any]:
+        """Mark or unmark an MR as merged (archived out of the active sidebar list)."""
+        with self._lock:
+            if merged and iid in self._active_mrs:
+                raise ValueError("该 MR 正在运行中，请先停止或等待结束后再标记已合并")
+        st = MrRunState.load(self.config.runs_path, iid)
+        if not st:
+            raise ValueError(f"未找到 MR !{iid} 的状态记录")
+        st.merged = bool(merged)
+        st.merged_at = utc_now_iso() if st.merged else ""
+        st.save(self.config.runs_path)
+        payload = st.to_dict()
+        self._on_loop_event(iid, "state", payload)
+        return payload
 
     def stop_mr(self, iid: int) -> dict[str, Any]:
         stop_file = self.config.runs_path / f"mr-{iid}" / "STOP"
@@ -834,6 +855,13 @@ def make_handler(manager: WorkbenchManager) -> type[BaseHTTPRequestHandler]:
                     return
                 if action == "stop":
                     self._send_json(manager.stop_mr(iid))
+                    return
+                if action == "merged":
+                    try:
+                        res = manager.set_mr_merged(iid, bool(body.get("merged", True)))
+                        self._send_json(res)
+                    except ValueError as exc:
+                        self._send_json({"error": str(exc)}, status=400)
                     return
                 if action == "recall-deferred":
                     try:

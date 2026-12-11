@@ -43,6 +43,10 @@
       <aside id="sidebar" class="sidebar" aria-label="审查任务列表">
         <div class="sidebar-top">
           <div class="filter-tabs" id="status-filters" role="tablist" aria-label="按状态筛选">
+            <button type="button" class="tab-btn tab-merged-bar" data-filter="merged" role="tab" aria-selected="false">
+              <span>✓ 已合并（归档）</span>
+              <span id="cnt-merged" class="tab-merged-cnt">0</span>
+            </button>
             <button type="button" class="tab-btn active" data-filter="all" role="tab" aria-selected="true">全部 <span id="cnt-all">0</span></button>
             <button type="button" class="tab-btn" data-filter="running" role="tab" aria-selected="false">运行中 <span id="cnt-running">0</span></button>
             <button type="button" class="tab-btn" data-filter="attention" role="tab" aria-selected="false">需介入 <span id="cnt-attention">0</span></button>
@@ -71,6 +75,7 @@
                 <h1 id="detail-title" class="detail-title"></h1>
               </div>
               <div class="detail-actions">
+                <button id="btn-toggle-merged" type="button" class="btn btn-success-ghost" title="标记为已合并并从当前列表移出">✓ 已合并</button>
                 <button id="btn-run-loop" type="button" class="btn btn-primary">继续审查</button>
                 <button id="btn-stop-loop" type="button" class="btn btn-danger" hidden>停止</button>
                 <button id="btn-copy-cli" type="button" class="btn btn-secondary">复制终端命令</button>
