@@ -125,6 +125,8 @@ class WorkbenchManager:
                 "unsafe_skip_permissions": self.config.unsafe_skip_permissions,
                 "review_sandbox": self.config.review_sandbox,
                 "review_effort": self.config.review_effort,
+                "final_full_audit_enabled": self.config.final_full_audit_enabled,
+                "final_audit_effort": self.config.final_audit_effort,
                 "feishu_notify_enabled": self.config.feishu_notify_enabled,
                 "fail_on": self.config.fail_on,
                 "local_repo": self.config.local_repo,
@@ -156,6 +158,10 @@ class WorkbenchManager:
                 self.config.review_sandbox = patch["review_sandbox"]
             if "review_effort" in patch and patch["review_effort"] in ("low", "medium", "high"):
                 self.config.review_effort = patch["review_effort"]
+            if "final_full_audit_enabled" in patch:
+                self.config.final_full_audit_enabled = bool(patch["final_full_audit_enabled"])
+            if "final_audit_effort" in patch and patch["final_audit_effort"] in ("low", "medium", "high"):
+                self.config.final_audit_effort = patch["final_audit_effort"]
             if "feishu_notify_enabled" in patch:
                 self.config.feishu_notify_enabled = bool(patch["feishu_notify_enabled"])
             if "default_author" in patch:
@@ -405,6 +411,8 @@ class WorkbenchManager:
             target = mr_dir / "orchestrator.log"
         elif kind == "review" and round_num > 0:
             target = mr_dir / f"round-{round_num}" / "review_raw.log"
+        elif kind == "final_review" and round_num > 0:
+            target = mr_dir / f"round-{round_num}" / "final_review_raw.log"
         elif kind == "fix" and round_num > 0:
             target = mr_dir / f"round-{round_num}" / "fix_raw.log"
         else:

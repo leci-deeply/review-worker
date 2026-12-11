@@ -856,6 +856,7 @@
       f.max_rounds.value = s.max_rounds || 5;
       f.review_sandbox.value = s.review_sandbox || "workspace-write";
       f.review_effort.value = s.review_effort || "medium";
+      f.final_full_audit_enabled.checked = s.final_full_audit_enabled !== false;
       f.reuse_fix_session.checked = s.reuse_fix_session !== false;
       f.unsafe_skip_permissions.checked = !!s.unsafe_skip_permissions;
       f.feishu_notify_enabled.checked = s.feishu_notify_enabled !== false;
@@ -900,6 +901,7 @@
           max_rounds: Number(f.max_rounds.value),
           review_sandbox: f.review_sandbox.value,
           review_effort: f.review_effort.value,
+          final_full_audit_enabled: f.final_full_audit_enabled.checked,
           reuse_fix_session: f.reuse_fix_session.checked,
           unsafe_skip_permissions: f.unsafe_skip_permissions.checked,
           feishu_notify_enabled: f.feishu_notify_enabled.checked,

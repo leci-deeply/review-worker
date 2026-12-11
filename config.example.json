@@ -12,6 +12,8 @@
   "review_sandbox": "workspace-write",
   "review_model": "",
   "review_effort": "medium",
+  "final_full_audit_enabled": true,
+  "final_audit_effort": "high",
   "fail_on": ["P0", "P1", "P2"],
   "fixer": "claude",
   "fixer_model": "",

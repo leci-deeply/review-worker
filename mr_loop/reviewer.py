@@ -101,6 +101,13 @@ def extract_review_paths_from_description(description: str, allowed_root: str) -
     return root_dir, repo_dir
 
 
+_HIGH_RISK_CHECKLIST = """### 高频漏检核查清单（按本次改动涉及的模块逐项核对）
+1. **跨事务 / 外部调用 / 回调后的状态一致性**：外部 RPC、HTTP 请求或回调返回后，是否仍复用调用前读取的角色、状态、版本号或首次查询 ID，导致在并发提交或状态变更（READ COMMITTED）下写出陈旧数据或错误跳过校验。
+2. **多步发布 / 回滚与故障恢复原子性**：涉及多资源变更（如配置、策略、Deployment/Pod、多节点）时，异常回滚是否只恢复部分资源、是否因单份「上一版快照」导致跨版本回滚（如 C→A）或重复执行覆盖基线；状态回读失败时是否静默吞错继续执行；运维命令/探针是否缺少前置权限（如 `get pods`）、校验过于宽松或仅校验单一节点。
+3. **数据库与代码层大小写 / 编码语义差异**：SQL 大小写不敏感排序规则（如 `utf8mb4_0900_ai_ci`）查出的记录，在 Python/JS 代码层用区分大小写的 `dict` 或集合索引时是否返回 `None`、漏匹配或抛异常。
+4. **前端布局极端视口、弹窗期静默刷新与旧版回退路径**：移动端横屏或小高度视口下预览/内容区是否被挤压或裁切；弹窗/编辑态打开期间后台静默刷新事件是否被直接丢弃而非延迟补刷；历史兼容分支或 fallback URL 是否漏传必要查询参数（如 `?v=1`）。"""
+
+
 def build_review_prompt(
     meta: MrMeta,
     round_num: int,
@@ -111,6 +118,7 @@ def build_review_prompt(
     extra_instructions: str = "",
     prev_reviewed_sha: str = "",
     prev_issues: list[ReviewIssue] | None = None,
+    review_kind: str = "full",
 ) -> str:
     extra_block = ""
     if extra_instructions.strip():
@@ -120,9 +128,11 @@ def build_review_prompt(
     if len(desc_snippet) > 1500:
         desc_snippet = desc_snippet[:1500] + "\n...(truncated)"
 
-    is_incremental = bool(prev_reviewed_sha and prev_reviewed_sha != head_sha)
+    effective_kind = review_kind
+    if effective_kind == "full" and prev_reviewed_sha and prev_reviewed_sha != head_sha:
+        effective_kind = "incremental"
 
-    if is_incremental:
+    if effective_kind == "incremental":
         prev_list_lines = []
         for idx, issue in enumerate(prev_issues or [], 1):
             loc = f"`{issue.file}:{issue.line}`" if issue.line > 0 else f"`{issue.file}`"
@@ -151,8 +161,8 @@ def build_review_prompt(
 1. 首先核实 `git -C {repo_dir} rev-parse HEAD` 必须等于 `{head_sha}`；若不一致，直接返回 `verdict="BLOCKED"`。
 2. **聚焦本轮增量修复**：优先检查 `git -C {repo_dir} diff --stat {prev_reviewed_sha}..{head_sha}` 与 `git -C {repo_dir} diff {prev_reviewed_sha}..{head_sha}`，结合相关受影响文件的调用链做验证：
    - 逐条核实上述「上轮问题清单」是否已彻底修复；
-   - 检查本轮新增修改是否引入新的回归、边界错误、并发/数据一致性漏洞或破坏契约；
-   - **不要重新发散扫描本轮未触及的旧代码，也不要把风格偏好标为 P0/P1/P2**（除非本轮新改动直接暴露了真实 P0/P1/P2 缺陷）。
+   - 检查本轮新增修改是否引入新的回归、边界错误、跨调用/回调状态漂移、大小写不匹配或回滚/契约问题；
+   - **不要重新发散扫描本轮未触及的旧代码，也不要把风格偏好标为 P0/P1/P2**（未触及文件的最终兜底会由后续全量终审门禁负责）。
 3. **效率护栏（必守）**：禁止全盘 `find` 搜索或尝试寻找/启动 `docker`、`podman`、`mysqld`、`mariadbd`、`redis-server` 等外部服务，也不要跑全仓重型测试；只做源码/调用链审查与必要的轻量单测或静态检查。
 4. 只有当你能给出**确切文件路径、行号、触发条件和代码证据**时才记为问题；确需产品口径拍板时将 `needs_human_decision` 设为 `true`。
 5. **禁止修改任何源码文件、禁止提交、禁止推送、禁止部署**。
@@ -162,6 +172,50 @@ def build_review_prompt(
    - 若上轮问题均已关闭且未发现 `{", ".join(fail_on)}` 新问题，`verdict` 为 `"PASS"`。
 
 请仅输出符合指定 JSON Schema 的最终 JSON 对象（中文表述清晰、具体）。
+"""
+
+    if effective_kind == "final_full":
+        return f"""你正在对 GitLab MR !{meta.iid} 执行**最终全量终审**（第 {round_num} 轮通过前的全新独立全量门禁，无任何历史对话上下文）。
+
+## 终审对象
+- MR: !{meta.iid} — {meta.title}
+- 链接: {meta.web_url}
+- 分支: `{meta.source_branch}` -> `{meta.target_branch}`
+- 审查代码目录: `{repo_dir}`
+- 最终必审提交 SHA: `{head_sha}`
+- 基线提交 SHA (`merge-base`): `{base_sha}`
+- 阻断通过的严重级别: `{", ".join(fail_on)}`
+
+## MR 描述摘要
+{desc_snippet or "(无)"}
+{extra_block}
+## 终审步骤与实证验证要求
+1. 首先核实 `git -C {repo_dir} rev-parse HEAD` 必须等于 `{head_sha}`；若不一致，直接返回 `verdict="BLOCKED"`。
+2. **完整全量复核（忽略中间增量轮次）**：必须基于完整改动 `git -C {repo_dir} diff --stat {base_sha}..{head_sha}` 与 `git -C {repo_dir} diff {base_sha}..{head_sha}` 逐文件审查，尤其重点复核早期提交新增但最近几轮未再触及的文件和工具脚本，以及上下游调用链和最终代码整体一致性。
+3. **定向实证复现（核心）**：对疑似 P0/P1/P2 路径，不要只凭肉眼静态推测，应尽量编写轻量最小复现脚本或运行相关模块定向单测（例如用内存/SQLite 模拟回调期间状态变更、畸形响应/异常探针输入、大小写差异查找、前端组件或边界参数测试）并在 `checks_run` 如实记录结果；临时脚本仅可放在 `/tmp`，运行后清理干净，确保 `{repo_dir}` 的 `git status` 保持完全干净。
+4. **效率护栏（必守）**：禁止全盘 `find` 搜索或尝试寻找/启动 `docker`、`podman`、`mysqld`、`mariadbd`、`redis-server` 等外部守护进程，也不要跑无关的全仓重型测试。
+5. 重点检查以下工程质量维度与高频漏检项（按实际改动命中项逐条核验）：
+   - 正确性与边界条件（空值、错误分支、状态机转换、幂等性、重试/超时/取消）
+   - 并发/竞态/锁顺序/数据一致性/SQL 性能与行数放大
+   - 接口契约与兼容性（前后向兼容、Schema 与运行时校验一致、配置/服务地址、浏览器与移动端兼容）
+   - 访问控制与配置合规性（按业务规则校验角色/范围判断一致、避免日志误输出凭据）
+   - 回归风险与关键行为测试覆盖缺口
+
+{_HIGH_RISK_CHECKLIST}
+
+6. 严格分级，不为凑数制造问题，不把纯代码风格偏好标为 P0/P1/P2：
+   - **P0**: 系统不可用、严重数据损坏/丢失、严重访问控制失效
+   - **P1**: 核心路径功能失败、并发死锁、契约破坏、关键权限校验或数据一致性错误
+   - **P2**: 特定条件下的功能缺陷、明显兼容/无障碍/资源泄漏/恢复能力问题、缺失关键回归测试
+   - **P3**: 轻微可改进项、可读性或非阻断优化建议
+7. 只有当你能给出**确切文件路径、行号、触发条件和代码/实证证据**时才记为问题；需要产品口径拍板且无法从代码/文档判断时，将对应问题的 `needs_human_decision` 设为 `true`。
+8. **禁止修改任何仓库源码文件、禁止提交、禁止推送、禁止部署**。
+9. 裁决规则：
+   - 若存在任意级别在 `{", ".join(fail_on)}` 内的确认问题，则 `verdict` 必须为 `"FAIL"`；
+   - 若因环境/仓库异常无法完成有效终审，则 `verdict` 必须为 `"BLOCKED"` 并在 `blocked_reason` 写明原因；
+   - 仅当完整全量终审未发现 `{", ".join(fail_on)}` 级别问题时，`verdict` 才可为 `"PASS"`。
+
+请仅输出符合指定 JSON Schema 的最终 JSON 对象（中文表述清晰、具体、可直接指导开发修复）。
 """
 
     return f"""你正在对 GitLab MR !{meta.iid} 执行第 {round_num} 轮**全新独立全量代码审查**（无任何历史对话上下文）。
@@ -188,6 +242,9 @@ def build_review_prompt(
    - 接口契约与兼容性（前后向兼容、Schema 与运行时校验一致、配置/服务地址、浏览器兼容）
    - 访问控制与配置合规性（按业务规则校验角色/范围判断一致、避免日志误输出凭据）
    - 回归风险与关键行为测试覆盖缺口
+
+{_HIGH_RISK_CHECKLIST}
+
 5. 严格分级，不为凑数制造问题，不把纯代码风格偏好标为 P0/P1/P2：
    - **P0**: 系统不可用、严重数据损坏/丢失、严重访问控制失效
    - **P1**: 核心路径功能失败、并发死锁、契约破坏、关键权限校验或数据一致性错误
@@ -425,6 +482,9 @@ class LocalReviewClient:
         extra_instructions: str = "",
         prev_reviewed_sha: str = "",
         prev_issues: list[ReviewIssue] | None = None,
+        review_kind: str = "full",
+        effort_override: str = "",
+        artifact_tag: str = "",
         on_output_line: Callable[[str], None] | None = None,
     ) -> tuple[ReviewResult, str, str]:
         prompt = build_review_prompt(
@@ -437,12 +497,14 @@ class LocalReviewClient:
             extra_instructions=extra_instructions or self.config.review_extra_instructions,
             prev_reviewed_sha=prev_reviewed_sha,
             prev_issues=prev_issues,
+            review_kind=review_kind,
         )
         artifacts = Path(sync.artifacts_dir)
         artifacts.mkdir(parents=True, exist_ok=True)
+        round_prefix = f"round-{round_num}-{artifact_tag}" if artifact_tag else f"round-{round_num}"
         schema_path = artifacts / "review-schema.json"
-        result_path = artifacts / f"round-{round_num}-result.json"
-        prompt_path = artifacts / f"round-{round_num}-prompt.md"
+        result_path = artifacts / f"{round_prefix}-result.json"
+        prompt_path = artifacts / f"{round_prefix}-prompt.md"
 
         schema_path.write_text(json.dumps(REVIEW_JSON_SCHEMA, ensure_ascii=False, indent=2), encoding="utf-8")
         prompt_path.write_text(prompt, encoding="utf-8")
@@ -451,6 +513,7 @@ class LocalReviewClient:
         if not shutil.which(codex_bin) and not Path(codex_bin).is_file():
             raise ReviewerError(f"未找到本地 codex 可执行文件: {codex_bin}")
 
+        effective_effort = effort_override or self.config.review_effort
         cmd = [
             codex_bin,
             "exec",
@@ -467,8 +530,8 @@ class LocalReviewClient:
             "--color",
             "never",
         ]
-        if self.config.review_effort:
-            cmd.extend(["-c", f'model_reasoning_effort="{self.config.review_effort}"'])
+        if effective_effort:
+            cmd.extend(["-c", f'model_reasoning_effort="{effective_effort}"'])
         if self.config.review_model:
             cmd.extend(["-m", self.config.review_model])
         cmd.append("-")
@@ -914,6 +977,9 @@ class SSHReviewClient:
         extra_instructions: str = "",
         prev_reviewed_sha: str = "",
         prev_issues: list[ReviewIssue] | None = None,
+        review_kind: str = "full",
+        effort_override: str = "",
+        artifact_tag: str = "",
         on_output_line: Callable[[str], None] | None = None,
     ) -> tuple[ReviewResult, str, str]:
         prompt = build_review_prompt(
@@ -926,15 +992,18 @@ class SSHReviewClient:
             extra_instructions=extra_instructions or self.config.review_extra_instructions,
             prev_reviewed_sha=prev_reviewed_sha,
             prev_issues=prev_issues,
+            review_kind=review_kind,
         )
         schema_b64 = base64.b64encode(
             json.dumps(REVIEW_JSON_SCHEMA, ensure_ascii=False, indent=2).encode("utf-8")
         ).decode("ascii")
 
+        round_prefix = f"round-{round_num}-{artifact_tag}" if artifact_tag else f"round-{round_num}"
         schema_remote = f"{sync.artifacts_dir}/review-schema.json"
-        result_remote = f"{sync.artifacts_dir}/round-{round_num}-result.json"
-        prompt_remote = f"{sync.artifacts_dir}/round-{round_num}-prompt.md"
+        result_remote = f"{sync.artifacts_dir}/{round_prefix}-result.json"
+        prompt_remote = f"{sync.artifacts_dir}/{round_prefix}-prompt.md"
 
+        effective_effort = effort_override or self.config.review_effort
         codex_args = [
             "exec",
             "--ephemeral",
@@ -950,8 +1019,8 @@ class SSHReviewClient:
             "--color",
             "never",
         ]
-        if self.config.review_effort:
-            codex_args.extend(["-c", f'model_reasoning_effort="{self.config.review_effort}"'])
+        if effective_effort:
+            codex_args.extend(["-c", f'model_reasoning_effort="{effective_effort}"'])
         if self.config.review_model:
             codex_args.extend(["-m", self.config.review_model])
         codex_args.append("-")

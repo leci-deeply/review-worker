@@ -65,10 +65,11 @@ def render_round_report_md(
     d1_review_dir: str,
     result: ReviewResult,
     fail_on: list[str],
+    title_label: str = "独立 Review",
 ) -> str:
     counts = result.severity_counts()
     lines = [
-        f"# MR !{meta.iid} 第 {round_num} 轮独立 Review 报告",
+        f"# MR !{meta.iid} 第 {round_num} 轮{title_label}报告",
         "",
         f"- **MR**: !{meta.iid} — {meta.title}",
         f"- **链接**: {meta.web_url}",
@@ -466,6 +467,7 @@ def run_mr_loop(
 
             # Node 4: D1_REVIEW (fresh ephemeral Codex session; R1=full, R2+=focused incremental)
             is_incremental = bool(prev_reviewed_sha and prev_reviewed_sha != sync.head_sha)
+            review_kind = "incremental" if is_incremental else "full"
             review_mode_label = "定向增量复审" if is_incremental else "全量审查"
             state.phase = "REVIEWING"
             state.set_node("D1_REVIEW", "running", f"{reviewer_tag} {review_mode_label} {sync.head_sha[:8]}")
@@ -495,6 +497,7 @@ def run_mr_loop(
                 sync,
                 prev_reviewed_sha=prev_reviewed_sha if is_incremental else "",
                 prev_issues=prev_blocking_issues if is_incremental else None,
+                review_kind=review_kind,
                 on_output_line=_stream_codex_line,
             )
 
@@ -557,15 +560,186 @@ def run_mr_loop(
 
             queued_notes = _consume_queued()
 
-            # Decision gate 1: PASS (only pass if no queued user modification pending)
+            # Mandatory Final Full Audit Gate:
+            # Whenever an incremental or lower-effort review passes, run one fresh high-effort
+            # full base..HEAD audit with empirical verification before allowing PASSED.
+            final_audit_ran = False
+            final_effort = config.final_audit_effort or config.review_effort
+            needs_final_audit = (
+                config.final_full_audit_enabled
+                and review_result.verdict == "PASS"
+                and not blocking
+                and not queued_notes
+                and (is_incremental or config.review_effort != final_effort)
+            )
+            if needs_final_audit:
+                if _is_stop_requested(runs_dir, target.iid):
+                    rec.outcome = "STOPPED"
+                    rec.finished_at = utc_now_iso()
+                    rec.note = "收到用户停止信号，未进入最终全量终审"
+                    state.rounds.append(rec)
+                    state.status = "STOPPED"
+                    state.phase = "DONE"
+                    state.stop_reason = rec.note
+                    state.set_node("JUDGE", "blocked", "已停止")
+                    state.append_timeline(role="system", kind="blocked", title="已手动停止", body=rec.note, round_num=round_num)
+                    save_and_notify(state)
+                    write_mr_summary_md(state, runs_dir)
+                    emit(state.stop_reason)
+                    return finish_run(state)
+
+                final_audit_ran = True
+                state.phase = "REVIEWING"
+                state.set_node("D1_REVIEW", "running", f"{reviewer_tag} 终审全量复核 {sync.head_sha[:8]}")
+                state.set_node("JUDGE", "pending", "等待终审全量复核")
+                save_and_notify(state)
+                emit(
+                    f"R{round_num}: {review_mode_label}通过，启动最终全量终审（base..HEAD，effort={final_effort}）"
+                    f"复核 {sync.head_sha[:10]}..."
+                )
+
+                final_header = (
+                    f"=== [R{round_num}-FINAL] {reviewer_tag} 最终全量终审 {sync.head_sha[:10]} "
+                    f"(effort={final_effort}, {sync.repo_dir}) ==="
+                )
+                with open(codex_live_path, "a", encoding="utf-8") as cf:
+                    cf.write("\n" + final_header + "\n")
+                notify("codex_log", {"mr_iid": target.iid, "line": final_header})
+
+                review_result, final_raw_log, _final_remote_json = reviewer.run_cx_review(
+                    meta,
+                    round_num,
+                    sync,
+                    review_kind="final_full",
+                    effort_override=final_effort,
+                    artifact_tag="final",
+                    on_output_line=_stream_codex_line,
+                )
+
+                final_json_path = round_dir / "final_review_result.json"
+                final_raw_path = round_dir / "final_review_raw.log"
+                final_md_path = round_dir / "final_review_report.md"
+                atomic_write_json(final_json_path, asdict(review_result))
+                final_raw_path.write_text(final_raw_log, encoding="utf-8")
+                final_report_md = render_round_report_md(
+                    meta,
+                    round_num,
+                    sync.head_sha,
+                    sync.base_sha,
+                    sync.review_dir,
+                    review_result,
+                    config.fail_on,
+                    title_label="最终全量终审",
+                )
+                final_md_path.write_text(final_report_md, encoding="utf-8")
+                reviewer.write_review_markdown(f"{sync.artifacts_dir}/round-{round_num}-final-review.md", final_report_md)
+
+                counts = review_result.severity_counts()
+                blocking = review_result.blocking_issues(config.fail_on)
+                fingerprint = review_result.fingerprint(config.fail_on)
+
+                rec.review_verdict = review_result.verdict
+                rec.review_summary = review_result.summary
+                rec.severity_counts = counts
+                rec.blocking_fingerprint = fingerprint
+                rec.review_result_path = str(final_json_path)
+                rec.review_report_path = str(final_md_path)
+
+                state.last_verdict = review_result.verdict
+                state.last_counts = counts
+                state.set_node(
+                    "D1_REVIEW",
+                    "done",
+                    f"终审 {review_result.verdict} (P0:{counts['P0']} P1:{counts['P1']} P2:{counts['P2']})",
+                )
+                state.append_timeline(
+                    role="cx",
+                    kind="review",
+                    title=f"{reviewer_tag} · R{round_num} 最终全量终审 (effort={final_effort})",
+                    body=review_result.summary,
+                    round_num=round_num,
+                    sha=sync.head_sha,
+                    verdict=review_result.verdict,
+                    counts=counts,
+                    issues=[asdict(i) for i in review_result.issues],
+                    checks_run=review_result.checks_run,
+                    log_ref={"round": round_num, "kind": "final_review"},
+                )
+                emit(
+                    f"R{round_num}: 最终全量终审结论={review_result.verdict} "
+                    f"(P0={counts['P0']} P1={counts['P1']} P2={counts['P2']} P3={counts['P3']})"
+                )
+
+                state.set_node("JUDGE", "running", "终审结果裁决与最新提交核验")
+                save_and_notify(state)
+                queued_notes.extend(_consume_queued())
+
+            # Decision gate 1: PASS (only pass if no queued user modification pending AND GitLab HEAD still matches)
             if review_result.verdict == "PASS" and not blocking and not queued_notes:
+                try:
+                    latest_meta = reviewer.fetch_mr_meta(target.iid)
+                except ReviewerError as exc:
+                    raise ReviewerBlockedError(
+                        f"审查通过后无法核验 GitLab 最新提交（已审 {sync.head_sha[:10]}）：{exc}"
+                    ) from exc
+
+                if latest_meta.head_sha and latest_meta.head_sha != sync.head_sha:
+                    meta = latest_meta
+                    state.title = meta.title or state.title
+                    state.source_branch = meta.source_branch or state.source_branch
+                    state.target_branch = meta.target_branch or state.target_branch
+                    state.current_sha = meta.head_sha
+                    expected_sha = meta.head_sha
+                    prev_reviewed_sha = sync.head_sha
+                    prev_blocking_issues = []
+                    rec.outcome = "STALE_HEAD"
+                    rec.finished_at = utc_now_iso()
+                    rec.note = f"审查期间 MR 已更新至新提交 {meta.head_sha[:10]}（已审 {sync.head_sha[:10]}）"
+                    state.rounds.append(rec)
+                    state.append_timeline(
+                        role="system",
+                        kind="status",
+                        title="检测到新提交，继续复审",
+                        body=rec.note,
+                        round_num=round_num,
+                        sha=meta.head_sha,
+                    )
+                    if round_num >= end_round:
+                        state.status = "BLOCKED"
+                        state.phase = "DONE"
+                        state.stop_reason = (
+                            f"已审提交 {sync.head_sha[:10]} 通过，但 GitLab 最新提交已变更为 "
+                            f"{meta.head_sha[:10]} 且已达轮次上限 ({end_round})，请续跑复审最新提交"
+                        )
+                        state.set_node("JUDGE", "blocked", "存在未审新提交")
+                        save_and_notify(state)
+                        write_mr_summary_md(state, runs_dir)
+                        emit(state.stop_reason)
+                        return finish_run(state)
+
+                    worktree = resolve_local_worktree(
+                        config,
+                        meta,
+                        explicit_worktree=str(worktree),
+                        expected_sha=meta.head_sha,
+                    )
+                    state.local_worktree = str(worktree)
+                    state.set_node("JUDGE", "done", f"新提交 {meta.head_sha[:8]}，继续复审")
+                    save_and_notify(state)
+                    write_mr_summary_md(state, runs_dir)
+                    emit(f"R{round_num}: {rec.note}，自动进入下一轮复审")
+                    continue
+
                 rec.outcome = "PASSED"
                 rec.finished_at = utc_now_iso()
-                rec.note = "独立审查通过（0 P0/P1/P2）"
+                audit_tag = "最终全量终审通过" if final_audit_ran else "独立审查通过"
+                rec.note = f"{audit_tag}（0 P0/P1/P2）"
                 state.rounds.append(rec)
                 state.status = "PASSED"
                 state.phase = "DONE"
-                state.stop_reason = f"第 {round_num} 轮全新 {reviewer_tag} 审查通过（提交 {sync.head_sha[:10]}，0 P0/P1/P2）"
+                state.stop_reason = (
+                    f"第 {round_num} 轮全新 {reviewer_tag} {audit_tag}（提交 {sync.head_sha[:10]}，0 P0/P1/P2）"
+                )
                 state.set_node("JUDGE", "done", "通过")
                 state.set_node("LOCAL_FIX", "done", "无需修复")
                 state.append_timeline(

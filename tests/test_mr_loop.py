@@ -99,6 +99,8 @@ class TestSchemaAndParsing(unittest.TestCase):
         p1 = build_review_prompt(meta, 1, "/srv/repo", "1" * 40, "0" * 40, ["P0", "P1", "P2"])
         self.assertIn("全量代码审查", p1)
         self.assertIn("禁止全盘", p1)
+        self.assertIn("高频漏检核查清单", p1)
+        self.assertIn("READ COMMITTED", p1)
         self.assertIn(f"{'0' * 40}..{'1' * 40}", p1)
 
         prev_issue = ReviewIssue("R1-01", "P2", "a.py", 12, "边界空值", "detail", "fix")
@@ -116,6 +118,23 @@ class TestSchemaAndParsing(unittest.TestCase):
         self.assertIn(f"{'1' * 40}..{'2' * 40}", p2)
         self.assertIn("边界空值", p2)
         self.assertIn("禁止全盘", p2)
+
+        p_final = build_review_prompt(
+            meta,
+            2,
+            "/srv/repo",
+            "2" * 40,
+            "0" * 40,
+            ["P0", "P1", "P2"],
+            prev_reviewed_sha="1" * 40,
+            review_kind="final_full",
+        )
+        self.assertIn("最终全量终审", p_final)
+        self.assertIn(f"{'0' * 40}..{'2' * 40}", p_final)
+        self.assertIn("定向实证复现", p_final)
+        self.assertIn("高频漏检核查清单", p_final)
+        self.assertIn("utf8mb4_0900_ai_ci", p_final)
+        self.assertIn("禁止全盘", p_final)
 
     def test_extract_review_paths_from_description(self) -> None:
         root = "/srv/workspace"
@@ -237,10 +256,20 @@ class TestOrchestratorLoop(unittest.TestCase):
                 max_rounds=4,
                 fixer="agy",
                 reuse_fix_session=True,
+                final_full_audit_enabled=False,
                 feishu_notify_enabled=False,
             )
             meta = self._make_meta()
             sha1, sha2, base_sha = "1" * 40, "2" * 40, "0" * 40
+            meta_after = MrMeta(
+                iid=meta.iid,
+                title=meta.title,
+                source_branch=meta.source_branch,
+                target_branch=meta.target_branch,
+                head_sha=sha2,
+                web_url=meta.web_url,
+                state="opened",
+            )
 
             syncs = [
                 SyncResult("/rev/mr-101", "/rev/mr-101", "/rev/mr-101/repo", sha1, base_sha, sha1),
@@ -276,7 +305,7 @@ class TestOrchestratorLoop(unittest.TestCase):
                 )
 
             with (
-                patch("mr_loop.reviewer.LocalReviewClient.fetch_mr_meta", return_value=meta),
+                patch("mr_loop.reviewer.LocalReviewClient.fetch_mr_meta", side_effect=[meta, meta_after]),
                 patch("mr_loop.orchestrator.resolve_local_worktree", return_value=Path(tmp)),
                 patch("mr_loop.reviewer.LocalReviewClient.sync_review_worktree", side_effect=syncs),
                 patch("mr_loop.reviewer.LocalReviewClient.run_cx_review", side_effect=reviews),
@@ -294,6 +323,143 @@ class TestOrchestratorLoop(unittest.TestCase):
             self.assertIsNotNone(loaded)
             self.assertEqual(loaded.status, "PASSED")
             self.assertTrue((cfg.runs_path / "mr-101" / "summary.md").is_file())
+
+    def test_final_full_audit_catches_missed_defect_then_passes(self) -> None:
+        from mr_loop.server import WorkbenchManager
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = LoopConfig(
+                review_mode="local",
+                state_dir=tmp,
+                max_rounds=5,
+                fixer="agy",
+                review_effort="medium",
+                final_full_audit_enabled=True,
+                final_audit_effort="high",
+                feishu_notify_enabled=False,
+            )
+            sha1, sha2, sha3, base_sha = "1" * 40, "2" * 40, "3" * 40, "0" * 40
+            meta1 = self._make_meta()
+            meta3 = MrMeta(
+                iid=meta1.iid,
+                title=meta1.title,
+                source_branch=meta1.source_branch,
+                target_branch=meta1.target_branch,
+                head_sha=sha3,
+                web_url=meta1.web_url,
+                state="opened",
+            )
+
+            syncs = [
+                SyncResult("/rev/mr-101", "/rev/mr-101", "/rev/mr-101/repo", sha1, base_sha, sha1),
+                SyncResult("/rev/mr-101", "/rev/mr-101", "/rev/mr-101/repo", sha2, base_sha, sha2),
+                SyncResult("/rev/mr-101", "/rev/mr-101", "/rev/mr-101/repo", sha3, base_sha, sha3),
+            ]
+            review_calls: list[tuple[str, str, str]] = []
+            review_responses = [
+                # R1 full (medium): FAIL
+                (
+                    ReviewResult("FAIL", sha1, "R1 发现问题", [ReviewIssue("R1-01", "P1", "a.py", 10, "首轮缺陷", "d", "s")]),
+                    "raw-r1",
+                    "/r1.json",
+                ),
+                # R2 incremental (medium): PASS -> triggers R2 final_full
+                (ReviewResult("PASS", sha2, "R2 增量通过", []), "raw-r2-inc", "/r2.json"),
+                # R2 final_full (high): catches a missed defect from earlier code!
+                (
+                    ReviewResult("FAIL", sha2, "终审发现漏网 P1", [ReviewIssue("F2-01", "P1", "k8s.py", 88, "回滚漏恢复部署", "d", "s")]),
+                    "raw-r2-final-log",
+                    "/r2-final.json",
+                ),
+                # R3 incremental (medium): PASS -> triggers R3 final_full
+                (ReviewResult("PASS", sha3, "R3 增量通过", []), "raw-r3-inc", "/r3.json"),
+                # R3 final_full (high): PASS!
+                (ReviewResult("PASS", sha3, "最终全量终审通过", []), "raw-r3-final-log", "/r3-final.json"),
+            ]
+
+            def fake_review(_meta, _rnd, _sync, *, review_kind="full", effort_override="", artifact_tag="", **_kw):
+                review_calls.append((review_kind, effort_override, artifact_tag))
+                return review_responses[len(review_calls) - 1]
+
+            fix_shas = [(sha1, sha2), (sha2, sha3)]
+            fix_idx = {"i": 0}
+
+            def fake_fixer(_cfg, _meta, _rnd, _wt, _sha, _res, **_kw):
+                before, after = fix_shas[fix_idx["i"]]
+                fix_idx["i"] += 1
+                return (FixOutcome("agy", "conv-1", before, after, True, f"fixed->{after[:6]}", "fixlog"), "prompt")
+
+            with (
+                patch("mr_loop.reviewer.LocalReviewClient.fetch_mr_meta", side_effect=[meta1, meta3]),
+                patch("mr_loop.orchestrator.resolve_local_worktree", return_value=Path(tmp)),
+                patch("mr_loop.reviewer.LocalReviewClient.sync_review_worktree", side_effect=syncs),
+                patch("mr_loop.reviewer.LocalReviewClient.run_cx_review", side_effect=fake_review),
+                patch("mr_loop.reviewer.LocalReviewClient.write_review_markdown"),
+                patch("mr_loop.orchestrator.run_local_fixer", side_effect=fake_fixer),
+            ):
+                st = run_mr_loop(cfg, MrTarget(iid=101))
+
+            self.assertEqual(st.status, "PASSED")
+            self.assertEqual(st.current_round, 3)
+            self.assertEqual(st.current_sha, sha3)
+            self.assertEqual(
+                review_calls,
+                [
+                    ("full", "", ""),
+                    ("incremental", "", ""),
+                    ("final_full", "high", "final"),
+                    ("incremental", "", ""),
+                    ("final_full", "high", "final"),
+                ],
+            )
+            self.assertIn("最终全量终审通过", st.stop_reason)
+            mgr = WorkbenchManager(cfg)
+            self.assertEqual(mgr.read_mr_log(101, kind="final_review", round_num=2), "raw-r2-final-log")
+
+    def test_stale_gitlab_head_prevents_passing_outdated_commit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = LoopConfig(
+                review_mode="local",
+                state_dir=tmp,
+                max_rounds=3,
+                final_full_audit_enabled=False,
+                feishu_notify_enabled=False,
+            )
+            sha1, sha2, base_sha = "1" * 40, "2" * 40, "0" * 40
+            meta1 = self._make_meta()
+            meta2 = MrMeta(
+                iid=meta1.iid,
+                title=meta1.title,
+                source_branch=meta1.source_branch,
+                target_branch=meta1.target_branch,
+                head_sha=sha2,
+                web_url=meta1.web_url,
+                state="opened",
+            )
+            syncs = [
+                SyncResult("/rev/mr-101", "/rev/mr-101", "/rev/mr-101/repo", sha1, base_sha, sha1),
+                SyncResult("/rev/mr-101", "/rev/mr-101", "/rev/mr-101/repo", sha2, base_sha, sha2),
+            ]
+            reviews = [
+                (ReviewResult("PASS", sha1, "旧提交通过", []), "raw1", "/r1.json"),
+                (ReviewResult("PASS", sha2, "新提交通过", []), "raw2", "/r2.json"),
+            ]
+
+            with (
+                # Initial fetch -> sha1; post-R1 check -> sha2 (stale!); post-R2 check -> sha2 (matches!)
+                patch("mr_loop.reviewer.LocalReviewClient.fetch_mr_meta", side_effect=[meta1, meta2, meta2]),
+                patch("mr_loop.orchestrator.resolve_local_worktree", return_value=Path(tmp)),
+                patch("mr_loop.reviewer.LocalReviewClient.sync_review_worktree", side_effect=syncs),
+                patch("mr_loop.reviewer.LocalReviewClient.run_cx_review", side_effect=reviews),
+                patch("mr_loop.reviewer.LocalReviewClient.write_review_markdown"),
+            ):
+                st = run_mr_loop(cfg, MrTarget(iid=101))
+
+            self.assertEqual(st.status, "PASSED")
+            self.assertEqual(st.current_round, 2)
+            self.assertEqual(st.current_sha, sha2)
+            self.assertEqual(st.rounds[0].outcome, "STALE_HEAD")
+            self.assertEqual(st.rounds[1].outcome, "PASSED")
 
     def test_oscillation_circuit_breaker(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -330,9 +496,24 @@ class TestOrchestratorLoop(unittest.TestCase):
 
     def test_direct_user_message_qa_and_commit_paths(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            cfg = LoopConfig(review_mode="local", state_dir=tmp, max_rounds=5, feishu_notify_enabled=False)
+            cfg = LoopConfig(
+                review_mode="local",
+                state_dir=tmp,
+                max_rounds=5,
+                final_full_audit_enabled=False,
+                feishu_notify_enabled=False,
+            )
             meta = self._make_meta()
             sha1, sha2, base_sha = "1" * 40, "2" * 40, "0" * 40
+            meta_after = MrMeta(
+                iid=meta.iid,
+                title=meta.title,
+                source_branch=meta.source_branch,
+                target_branch=meta.target_branch,
+                head_sha=sha2,
+                web_url=meta.web_url,
+                state="opened",
+            )
 
             def fake_qa(_cfg, _meta, _rnd, _wt, _sha, _res, *, direct_user_message=None, **_kw):
                 self.assertEqual(direct_user_message, "为什么用 Redis？")
@@ -353,7 +534,7 @@ class TestOrchestratorLoop(unittest.TestCase):
                 return (FixOutcome("agy", "conv-edit", sha1, sha2, True, "已修改并推送", "log"), "prompt")
 
             with (
-                patch("mr_loop.reviewer.LocalReviewClient.fetch_mr_meta", return_value=meta),
+                patch("mr_loop.reviewer.LocalReviewClient.fetch_mr_meta", side_effect=[meta, meta_after]),
                 patch("mr_loop.orchestrator.resolve_local_worktree", return_value=Path(tmp)),
                 patch(
                     "mr_loop.reviewer.LocalReviewClient.sync_review_worktree",

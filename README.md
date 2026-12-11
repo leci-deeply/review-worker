@@ -10,7 +10,9 @@
 - **硬隔离上下文**：
   - **审查端（Codex）**：每轮均启动全新无历史上下文的 `codex exec --ephemeral --output-schema`，输出结构化 JSON（`PASS | FAIL | BLOCKED` + `P0–P3` 问题清单）。
   - **修复端（Claude Code / Codex / AGY）**：不同 MR 使用独立 Git worktree 与独立会话；同一 MR 默认复用专属修复会话（可在设置关闭）。
-- **R1 全量 + R2+ 定向增量复审**：首轮全量审查 `base..HEAD`，后续轮次仍用全新 Codex 会话但聚焦 `上轮 SHA..最新 SHA` 增量修改与上轮问题关闭验证，降低轮次发散与耗时。
+- **两阶段审查（中间快速增量 + 终审全量门禁）**：
+  - 首轮全量审查 `base..HEAD`，后续修复轮用全新 Codex 会话按 `review_effort`（默认 `medium`）定向复审 `上轮 SHA..最新 SHA` 增量修改，缩短每轮等待。
+  - 通过前默认强制执行一次 `high` 强度的**最终全量终审**（`final_full_audit_enabled: true`），重扫完整 `base..HEAD` 并结合最小复现脚本核查跨事务/回调状态一致性、多步发布回滚原子性、SQL 与代码大小写语义及前端极端视口/刷新等高频漏检项；终审通过后再二次核验 GitLab 最新提交 SHA 一致才置为 `PASSED`。
 - **可视化 Web 工作台（`mr-loop serve`）**：
   - 顶部单入口直接输入一个或多个 GitLab MR 链接/编号启动，或按需从 GitLab 列表勾选。
   - 左右分栏：左侧为 6 节点状态流 + 接力对话卡片 + 底部常驻输入框（随时插话、拍板、排队留言、一键带入未修问题）；右侧按需查看 Codex 与调度日志。
@@ -46,6 +48,8 @@ cp config.example.json config.json
   "gitlab_project": "group/project",
   "fixer": "claude",
   "review_effort": "medium",
+  "final_full_audit_enabled": true,
+  "final_audit_effort": "high",
   "fixer_effort": "medium"
 }
 ```

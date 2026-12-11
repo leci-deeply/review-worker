@@ -43,7 +43,9 @@ class LoopConfig:
     # Review settings (Codex)
     review_sandbox: str = "workspace-write"  # read-only | workspace-write
     review_model: str = ""
-    review_effort: str = "medium"  # low | medium | high
+    review_effort: str = "medium"  # low | medium | high (used for R1 and incremental rounds)
+    final_full_audit_enabled: bool = True  # Require a high-effort full base..HEAD audit before PASSED
+    final_audit_effort: str = "high"  # low | medium | high
     review_extra_instructions: str = ""
     fail_on: list[str] = field(default_factory=lambda: ["P0", "P1", "P2"])
 

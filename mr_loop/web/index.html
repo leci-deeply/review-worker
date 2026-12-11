@@ -234,6 +234,10 @@
         </div>
         <div class="form-checks">
           <label class="check-row">
+            <input name="final_full_audit_enabled" type="checkbox">
+            <span>放行前强制执行一轮 high 全量终审（防增量漏检，推荐）</span>
+          </label>
+          <label class="check-row">
             <input name="reuse_fix_session" type="checkbox">
             <span>同一 MR 复用本机专属修复会话</span>
           </label>
