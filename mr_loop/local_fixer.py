@@ -514,19 +514,37 @@ def run_local_fixer(
 
     head_before = _git(worktree, "rev-parse", "HEAD").stdout.strip()
     t0 = time.monotonic()
-    try:
-        proc = subprocess.run(
-            cmd,
-            cwd=str(worktree),
-            text=True,
-            capture_output=True,
-            timeout=config.fix_timeout,
-            env=os.environ.copy(),
-        )
-    except subprocess.TimeoutExpired as exc:
-        raise LocalFixError(
-            f"本地修复工具 {config.fixer} 超时（>{config.fix_timeout}s），MR !{meta.iid} R{round_num}"
-        ) from exc
+    transient_err_re = re.compile(
+        r"Eligibility check failed|fetchUserInfo|unexpected EOF|:\s*EOF\b|connection reset|TLS handshake timeout",
+        re.IGNORECASE,
+    )
+    proc: subprocess.CompletedProcess[str] | None = None
+    for attempt in range(2):
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(worktree),
+                text=True,
+                capture_output=True,
+                timeout=config.fix_timeout,
+                env=os.environ.copy(),
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise LocalFixError(
+                f"本地修复工具 {config.fixer} 超时（>{config.fix_timeout}s），MR !{meta.iid} R{round_num}"
+            ) from exc
+
+        if proc.returncode == 0:
+            break
+        err_text = (proc.stderr or proc.stdout or "")[-600:]
+        if attempt == 0 and transient_err_re.search(err_text):
+            cur_head = _git(worktree, "rev-parse", "HEAD").stdout.strip()
+            dirty_now = _git(worktree, "status", "--porcelain").stdout.strip()
+            if cur_head == head_before and not dirty_now:
+                time.sleep(3)
+                continue
+        break
+    assert proc is not None
 
     elapsed = time.monotonic() - t0
     raw_log = (

@@ -913,6 +913,63 @@ class TestArbiterAndReviewPlanner(unittest.TestCase):
             reloaded = MrRunState.load(cfg.runs_path, 404)
             self.assertEqual(reloaded.deferred_issues, [])
 
+    def test_arbiter_cli_fast_agy_flags_structured_output_and_eof_retry(self) -> None:
+        from mr_loop.arbiter import _invoke_arbiter_cli
+
+        cfg = LoopConfig(arbiter_tool="agy", arbiter_effort="low")
+        seen_cmds: list[list[str]] = []
+        responses = [
+            subprocess.CompletedProcess(
+                ["agy"], 1, "", 'error: Eligibility check failed: Post "https://example": EOF'
+            ),
+            subprocess.CompletedProcess(
+                ["agy"],
+                0,
+                json.dumps(
+                    {
+                        "conversation_id": "c-1",
+                        "status": "SUCCESS",
+                        "response": "ignored",
+                        "structured_output": {
+                            "summary": "快速裁决完成",
+                            "decisions": [
+                                {
+                                    "id": "P2-1",
+                                    "action": "FIX",
+                                    "category": "core_bug",
+                                    "confidence": "high",
+                                    "reason": "真实缺陷",
+                                }
+                            ],
+                        },
+                    },
+                    ensure_ascii=False,
+                ),
+                "",
+            ),
+        ]
+
+        def fake_run(cmd, **_kw):
+            seen_cmds.append(cmd)
+            return responses[len(seen_cmds) - 1]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with (
+                patch("mr_loop.arbiter.shutil.which", return_value="/usr/local/bin/agy"),
+                patch("mr_loop.arbiter.time.sleep"),
+                patch("mr_loop.arbiter.subprocess.run", side_effect=fake_run),
+            ):
+                text, _raw = _invoke_arbiter_cli(cfg, "judge prompt", Path(tmp))
+
+        self.assertEqual(len(seen_cmds), 2)
+        self.assertIn("--effort", seen_cmds[0])
+        self.assertIn("low", seen_cmds[0])
+        self.assertIn("--disable-slash-commands", seen_cmds[0])
+        self.assertIn("--json-schema", seen_cmds[0])
+        parsed = json.loads(text)
+        self.assertEqual(parsed["summary"], "快速裁决完成")
+        self.assertEqual(parsed["decisions"][0]["action"], "FIX")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -54,7 +54,8 @@ class LoopConfig:
     # Independent Arbiter AI settings (triages P2s with hard P0/P1 guardrails)
     arbiter_enabled: bool = True
     arbiter_tool: str = "agy"  # agy | claude | codex
-    arbiter_timeout: int = 180
+    arbiter_effort: str = "low"  # low | medium | high
+    arbiter_timeout: int = 240
 
     # Fixer settings (agy | claude | codex | cz)
     fixer: str = "claude"

@@ -31,6 +31,45 @@ ALLOWED_DEFER_CATEGORIES = {
     "patch_churn_complexity",
 }
 
+ARBITER_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["summary", "decisions"],
+    "properties": {
+        "summary": {"type": "string"},
+        "decisions": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["id", "action", "category", "confidence", "reason"],
+                "properties": {
+                    "id": {"type": "string"},
+                    "action": {"type": "string", "enum": ["FIX", "DEFER", "ESCALATE"]},
+                    "category": {
+                        "type": "string",
+                        "enum": [
+                            "core_bug",
+                            "regression",
+                            "out_of_scope",
+                            "over_defensive_edge",
+                            "patch_churn_complexity",
+                            "human_policy",
+                        ],
+                    },
+                    "confidence": {"type": "string", "enum": ["high", "medium", "low"]},
+                    "reason": {"type": "string"},
+                },
+            },
+        },
+    },
+}
+
+_TRANSIENT_CLI_ERR_RE = re.compile(
+    r"Eligibility check failed|fetchUserInfo|unexpected EOF|:\s*EOF\b|connection reset|TLS handshake timeout",
+    re.IGNORECASE,
+)
+
 
 @dataclass
 class DiffStats:
@@ -293,6 +332,10 @@ def _build_arbiter_prompt(
 
     return f"""你是独立的代码审查裁决官（Arbiter），只负责对审查 AI 报出的 **P2** 问题做工程取舍裁决，不写代码、不额外挖新问题。
 
+## 执行约束（必守）
+- **禁止调用任何文件读取、命令执行、搜索或外部工具**；不要尝试打开仓库源码。
+- 仅基于下方已给出的 MR 描述、审查详情与历史轮次数据，快速完成判断并直接输出 JSON。
+
 ## MR 背景与目标
 - MR: !{meta.iid} — {meta.title}
 - 分支: `{meta.source_branch}` -> `{meta.target_branch}`
@@ -312,6 +355,7 @@ def _build_arbiter_prompt(
 
 1. **必须判 `FIX`**（绝不可降级）：
    - 属于本次 MR 目标范围内的真实功能缺陷、可复现回归、明显兼容性/数据一致性/安全边界/错误吞没问题，且修复清晰可控。
+   - **注意**：若修复仅需极少改动（例如补充几行输入/参数校验）且无架构复杂度风险，即便该文件轮次较多也应判 `FIX`，不要一刀切降级。
 2. **仅当明确满足以下任一硬条件、且你把握为 `high` 时，才可判 `DEFER`（降级备案、不阻断本次 MR）**：
    - `out_of_scope`：明显超出本次 MR 原始目标的既有历史代码问题或额外需求扩张；
    - `over_defensive_edge`：需要多个极低概率条件同时成立的过度防御假设（如理论微秒级多重并发组合、与真实部署模型无关的极端构造）；
@@ -337,26 +381,53 @@ def _build_arbiter_prompt(
 
 
 def _invoke_arbiter_cli(config: LoopConfig, prompt: str, cwd: Path) -> tuple[str, str]:
-    """Invoke fresh stateless CLI (agy | claude | codex) for read-only Arbiter JSON decision."""
+    """Invoke fresh stateless CLI (agy | claude | codex) for fast read-only Arbiter JSON decision."""
     tool = (config.arbiter_tool or "agy").strip().lower()
+    effort = (config.arbiter_effort or "low").strip().lower()
+    schema_json = json.dumps(ARBITER_JSON_SCHEMA, ensure_ascii=False, separators=(",", ":"))
+
     if tool == "agy":
         if not shutil.which("agy"):
             raise RuntimeError("未找到本机 agy 命令")
-        cmd = ["agy", "--output-format", "json", f"--print={prompt}"]
-        proc = subprocess.run(cmd, cwd=str(cwd), text=True, capture_output=True, timeout=config.arbiter_timeout)
-        raw_log = f"=== Arbiter (agy) exit={proc.returncode} ===\n{proc.stdout}\n{proc.stderr}\n"
-        if proc.returncode != 0:
-            raise RuntimeError(f"agy 裁决失败 (exit {proc.returncode}): {(proc.stderr or proc.stdout).strip()[-300:]}")
-        parsed = _extract_json_from_stdout(proc.stdout)
-        text = str(parsed.get("response") or parsed.get("result") or proc.stdout)
-        return text, raw_log
+        cmd = [
+            "agy",
+            "--disable-slash-commands",
+            "--output-format",
+            "json",
+            "--json-schema",
+            schema_json,
+        ]
+        if effort in ("none", "low", "medium", "high"):
+            cmd.extend(["--effort", effort])
+        cmd.append(f"--print={prompt}")
+
+        last_err = ""
+        for attempt in range(2):
+            proc = subprocess.run(cmd, cwd=str(cwd), text=True, capture_output=True, timeout=config.arbiter_timeout)
+            raw_log = f"=== Arbiter (agy, effort={effort}) exit={proc.returncode} ===\n{proc.stdout}\n{proc.stderr}\n"
+            if proc.returncode == 0:
+                parsed = _extract_json_from_stdout(proc.stdout)
+                structured = parsed.get("structured_output")
+                if isinstance(structured, dict) and isinstance(structured.get("decisions"), list):
+                    return json.dumps(structured, ensure_ascii=False), raw_log
+                text = str(parsed.get("response") or parsed.get("result") or proc.stdout)
+                return text, raw_log
+            err_tail = (proc.stderr or proc.stdout).strip()[-300:]
+            last_err = f"agy 裁决失败 (exit {proc.returncode}): {err_tail}"
+            if attempt == 0 and _TRANSIENT_CLI_ERR_RE.search(err_tail):
+                time.sleep(3)
+                continue
+            raise RuntimeError(last_err)
+        raise RuntimeError(last_err)
 
     if tool == "claude":
         if not shutil.which("claude"):
             raise RuntimeError("未找到本机 claude 命令")
         cmd = ["claude", "-p", prompt, "--output-format", "json"]
+        if effort in ("low", "medium", "high"):
+            cmd.extend(["--effort", effort])
         proc = subprocess.run(cmd, cwd=str(cwd), text=True, capture_output=True, timeout=config.arbiter_timeout)
-        raw_log = f"=== Arbiter (claude) exit={proc.returncode} ===\n{proc.stdout}\n{proc.stderr}\n"
+        raw_log = f"=== Arbiter (claude, effort={effort}) exit={proc.returncode} ===\n{proc.stdout}\n{proc.stderr}\n"
         if proc.returncode != 0:
             raise RuntimeError(f"claude 裁决失败 (exit {proc.returncode}): {(proc.stderr or proc.stdout).strip()[-300:]}")
         parsed = _extract_json_from_stdout(proc.stdout)
@@ -377,10 +448,12 @@ def _invoke_arbiter_cli(config: LoopConfig, prompt: str, cwd: Path) -> tuple[str
             "--json",
             "--color",
             "never",
-            prompt,
         ]
+        if effort in ("low", "medium", "high"):
+            cmd.extend(["-c", f'model_reasoning_effort="{effort}"'])
+        cmd.append(prompt)
         proc = subprocess.run(cmd, cwd=str(cwd), text=True, capture_output=True, timeout=config.arbiter_timeout)
-        raw_log = f"=== Arbiter (codex) exit={proc.returncode} ===\n{proc.stdout}\n{proc.stderr}\n"
+        raw_log = f"=== Arbiter (codex, effort={effort}) exit={proc.returncode} ===\n{proc.stdout}\n{proc.stderr}\n"
         if proc.returncode != 0:
             raise RuntimeError(f"codex 裁决失败 (exit {proc.returncode}): {(proc.stderr or proc.stdout).strip()[-300:]}")
         _tid, text = _extract_codex_jsonl(proc.stdout)
