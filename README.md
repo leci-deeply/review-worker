@@ -10,9 +10,10 @@
 - **硬隔离上下文**：
   - **审查端（Codex）**：每轮均启动全新无历史上下文的 `codex exec --ephemeral --output-schema`，输出结构化 JSON（`PASS | FAIL | BLOCKED` + `P0–P3` 问题清单）。
   - **修复端（Claude Code / Codex / AGY）**：不同 MR 使用独立 Git worktree 与独立会话；同一 MR 默认复用专属修复会话（可在设置关闭）。
-- **两阶段审查（中间快速增量 + 终审全量门禁）**：
-  - 首轮全量审查 `base..HEAD`，后续修复轮用全新 Codex 会话按 `review_effort`（默认 `medium`）定向复审 `上轮 SHA..最新 SHA` 增量修改，缩短每轮等待。
-  - 通过前默认强制执行一次 `high` 强度的**最终全量终审**（`final_full_audit_enabled: true`），重扫完整 `base..HEAD` 并结合最小复现脚本核查跨事务/回调状态一致性、多步发布回滚原子性、SQL 与代码大小写语义及前端极端视口/刷新等高频漏检项；终审通过后再二次核验 GitLab 最新提交 SHA 一致才置为 `PASSED`。
+- **三角色分权 + 档位路由（审查 AI + 裁决 AI + 修复 AI）**：
+  - **审查 AI（Codex）**：首轮 `R1` 默认前置 `high` 全量深审（极小改动自动轻量全量）一次性挖全问题；后续修复轮根据本轮 `git diff` 规模与高危路径自动路由到 `L1 轻量验收 (low)` 或 `L2 定向复审 (medium)`；仅当累计修复扩散较大或从未跑过 `high` 全量时，才在通过前补充 1 次 `L3 最终全量终审`（整条 MR 有上限）。
+  - **独立裁决 AI（Arbiter，默认 `agy`，可切换 `claude` / `codex`）**：只读无上下文分诊审查结果——P0/P1 代码层硬锁必修不可放行；仅对高置信度且命中越界/过度防御/热点文件反复打补丁的 P2 判为「降级备案」，拿不准则暂停交人拍板；备案项会写入汇总与飞书通知，并支持在工作台一键「退回必修」。
+  - **修复 AI（Claude Code / Codex / AGY）**：只按裁决后的必修清单在独立 Git worktree 修复并推回原分支，通过前二次核验 GitLab 最新提交 SHA 一致才置为 `PASSED`。
 - **可视化 Web 工作台（`mr-loop serve`）**：
   - 顶部单入口直接输入一个或多个 GitLab MR 链接/编号启动，或按需从 GitLab 列表勾选。
   - 左右分栏：左侧为 6 节点状态流 + 接力对话卡片 + 底部常驻输入框（随时插话、拍板、排队留言、一键带入未修问题）；右侧按需查看 Codex 与调度日志。
@@ -48,8 +49,11 @@ cp config.example.json config.json
   "gitlab_project": "group/project",
   "fixer": "claude",
   "review_effort": "medium",
+  "r1_full_high_enabled": true,
   "final_full_audit_enabled": true,
   "final_audit_effort": "high",
+  "arbiter_enabled": true,
+  "arbiter_tool": "claude",
   "fixer_effort": "medium"
 }
 ```
@@ -122,7 +126,8 @@ mr-loop stop 123
 mr_loop/
   config.py        # 配置加载（支持 local 与 ssh 两种审查模式）
   models.py        # 状态模型、6 节点定义与 OpenAI Strict JSON Schema
-  reviewer.py      # LocalReviewClient（单机）与 SSHReviewClient（跨机）
+  arbiter.py       # 独立裁决 AI（P0/P1 硬锁、P2 分诊备案）与审查档位路由
+  reviewer.py      # LocalReviewClient（单机）与 SSHReviewClient（跨机抗断链）
   local_fixer.py   # Git worktree 安全护栏与 agy / claude / codex 修复器
   orchestrator.py  # 多 MR 并发闭环状态机与熔断逻辑
   feishu.py        # 可选飞书通知（lark-cli）

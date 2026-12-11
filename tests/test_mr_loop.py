@@ -256,7 +256,9 @@ class TestOrchestratorLoop(unittest.TestCase):
                 max_rounds=4,
                 fixer="agy",
                 reuse_fix_session=True,
+                r1_full_high_enabled=False,
                 final_full_audit_enabled=False,
+                arbiter_enabled=False,
                 feishu_notify_enabled=False,
             )
             meta = self._make_meta()
@@ -334,8 +336,11 @@ class TestOrchestratorLoop(unittest.TestCase):
                 max_rounds=5,
                 fixer="agy",
                 review_effort="medium",
+                r1_full_high_enabled=False,
                 final_full_audit_enabled=True,
                 final_audit_effort="high",
+                max_extra_full_audits=2,
+                arbiter_enabled=False,
                 feishu_notify_enabled=False,
             )
             sha1, sha2, sha3, base_sha = "1" * 40, "2" * 40, "3" * 40, "0" * 40
@@ -405,14 +410,13 @@ class TestOrchestratorLoop(unittest.TestCase):
             self.assertEqual(
                 review_calls,
                 [
-                    ("full", "", ""),
-                    ("incremental", "", ""),
+                    ("full", "medium", ""),
+                    ("incremental", "medium", ""),
                     ("final_full", "high", "final"),
-                    ("incremental", "", ""),
-                    ("final_full", "high", "final"),
+                    ("incremental", "medium", ""),
                 ],
             )
-            self.assertIn("最终全量终审通过", st.stop_reason)
+            self.assertIn("独立审查通过", st.stop_reason)
             mgr = WorkbenchManager(cfg)
             self.assertEqual(mgr.read_mr_log(101, kind="final_review", round_num=2), "raw-r2-final-log")
 
@@ -422,7 +426,9 @@ class TestOrchestratorLoop(unittest.TestCase):
                 review_mode="local",
                 state_dir=tmp,
                 max_rounds=3,
+                r1_full_high_enabled=False,
                 final_full_audit_enabled=False,
+                arbiter_enabled=False,
                 feishu_notify_enabled=False,
             )
             sha1, sha2, base_sha = "1" * 40, "2" * 40, "0" * 40
@@ -463,7 +469,14 @@ class TestOrchestratorLoop(unittest.TestCase):
 
     def test_oscillation_circuit_breaker(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            cfg = LoopConfig(review_mode="local", state_dir=tmp, max_rounds=5, feishu_notify_enabled=False)
+            cfg = LoopConfig(
+                review_mode="local",
+                state_dir=tmp,
+                max_rounds=5,
+                r1_full_high_enabled=False,
+                arbiter_enabled=False,
+                feishu_notify_enabled=False,
+            )
             meta = self._make_meta()
             sha1, sha2, base_sha = "1" * 40, "2" * 40, "0" * 40
             same_issue = ReviewIssue("R-1", "P1", "a.py", 10, "重复问题", "detail", "fix")
@@ -500,7 +513,9 @@ class TestOrchestratorLoop(unittest.TestCase):
                 review_mode="local",
                 state_dir=tmp,
                 max_rounds=5,
+                r1_full_high_enabled=False,
                 final_full_audit_enabled=False,
+                arbiter_enabled=False,
                 feishu_notify_enabled=False,
             )
             meta = self._make_meta()
@@ -671,6 +686,232 @@ class TestSSHDetachedAutoReconnect(unittest.TestCase):
         self.assertTrue(any("已重新连上" in line for line in streamed))
         self.assertIn("exit=0", raw_log)
         self.assertEqual(call_idx["i"], len(responses))
+
+
+class TestArbiterAndReviewPlanner(unittest.TestCase):
+    def test_arbiter_hard_locks_p0_p1_and_guards_low_confidence_defer(self) -> None:
+        from mr_loop.arbiter import DiffStats, run_arbiter_triage
+
+        cfg = LoopConfig(arbiter_enabled=True, arbiter_tool="agy")
+        meta = MrMeta(iid=303, title="Arbiter test", source_branch="feat/a", target_branch="master", head_sha="a" * 40)
+        res = ReviewResult(
+            verdict="FAIL",
+            reviewed_sha="a" * 40,
+            summary="1 P1 + 2 P2",
+            issues=[
+                ReviewIssue("I-1", "P1", "auth.py", 10, "权限漏判", "detail", "fix"),
+                ReviewIssue("I-2", "P2", "backfill.py", 20, "不同 IPv6 源站复用已完成检查点", "detail", "fix"),
+                ReviewIssue("I-3", "P2", "ui.tsx", 30, "罕见组合边缘态", "detail", "fix"),
+            ],
+        )
+
+        # Arbiter tries to defer both P2s, one with high confidence + valid category, one with medium confidence
+        fake_resp = json.dumps(
+            {
+                "summary": "降级 1 项过度防御，另 1 项置信度中等",
+                "decisions": [
+                    {
+                        "id": "I-2",
+                        "action": "DEFER",
+                        "category": "over_defensive_edge",
+                        "confidence": "high",
+                        "reason": "与实际单源站部署无关的过度防御假设",
+                    },
+                    {
+                        "id": "I-3",
+                        "action": "DEFER",
+                        "category": "over_defensive_edge",
+                        "confidence": "medium",
+                        "reason": "不太确定是否影响真实用户",
+                    },
+                ],
+            },
+            ensure_ascii=False,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch("mr_loop.arbiter._invoke_arbiter_cli", return_value=(fake_resp, "raw-arb")):
+                out = run_arbiter_triage(
+                    cfg,
+                    meta,
+                    round_num=2,
+                    head_sha="a" * 40,
+                    review_result=res,
+                    rounds=[],
+                    prior_deferred=[],
+                    diff_stats=DiffStats(available=False),
+                    sandbox_cwd=Path(tmp),
+                )
+
+            # P1 is hard-locked to FIX
+            self.assertEqual([i.id for i in out.fix_issues], ["I-1"])
+            # High-confidence valid P2 is DEFER
+            self.assertEqual([d["id"] for d in out.deferred_issues], ["I-2"])
+            # Medium-confidence DEFER is caught by guardrail and escalated in R2+
+            self.assertEqual([i.id for i in out.escalate_issues], ["I-3"])
+
+            # Fail-safe on Arbiter CLI failure: keeps all issues as FIX
+            with patch("mr_loop.arbiter._invoke_arbiter_cli", side_effect=RuntimeError("cli down")):
+                out_err = run_arbiter_triage(
+                    cfg,
+                    meta,
+                    round_num=2,
+                    head_sha="a" * 40,
+                    review_result=res,
+                    rounds=[],
+                    prior_deferred=[],
+                    diff_stats=DiffStats(available=False),
+                    sandbox_cwd=Path(tmp),
+                )
+            self.assertEqual({i.id for i in out_err.fix_issues}, {"I-1", "I-2", "I-3"})
+            self.assertEqual(out_err.deferred_issues, [])
+
+    def test_review_strategy_planner_and_supplementary_audit_cap(self) -> None:
+        from mr_loop.arbiter import DiffStats, plan_review_strategy, should_run_supplementary_full_audit
+
+        cfg = LoopConfig(r1_full_high_enabled=True, final_full_audit_enabled=True, final_audit_effort="high", max_extra_full_audits=1)
+
+        # R1 normal MR -> L3_FULL_HIGH upfront
+        with patch(
+            "mr_loop.arbiter.compute_git_diff_stats",
+            return_value=DiffStats(total_lines=180, file_count=4, files=["a.py", "b.py", "c.py", "d.py"], available=True),
+        ):
+            p1 = plan_review_strategy(cfg, worktree=Path("."), base_sha="0" * 40, head_sha="1" * 40, prev_reviewed_sha="", round_num=1)
+        self.assertEqual(p1.tier, "L3_FULL_HIGH")
+        self.assertEqual(p1.effort, "high")
+
+        # R2 tiny non-high-risk fix -> L1_MICRO (low effort)
+        with patch(
+            "mr_loop.arbiter.compute_git_diff_stats",
+            return_value=DiffStats(total_lines=25, file_count=1, files=["ui.tsx"], high_risk_files=[], available=True),
+        ):
+            p2 = plan_review_strategy(cfg, worktree=Path("."), base_sha="0" * 40, head_sha="2" * 40, prev_reviewed_sha="1" * 40, round_num=2)
+        self.assertEqual(p2.tier, "L1_MICRO")
+        self.assertEqual(p2.effort, "low")
+
+        # After R1 already ran L3_FULL_HIGH, small cumulative repair (40 lines) -> NO duplicate full audit!
+        with patch(
+            "mr_loop.arbiter.compute_git_diff_stats",
+            return_value=DiffStats(total_lines=40, file_count=2, files=["ui.tsx", "a.py"], available=True),
+        ):
+            need, _reason = should_run_supplementary_full_audit(
+                cfg,
+                worktree=Path("."),
+                head_sha="2" * 40,
+                current_plan=p2,
+                last_full_high_sha="1" * 40,
+                extra_full_audits_used=0,
+            )
+        self.assertFalse(need)
+
+        # Large cumulative repair (320 lines) -> triggers 1 supplementary full audit, then capped
+        with patch(
+            "mr_loop.arbiter.compute_git_diff_stats",
+            return_value=DiffStats(total_lines=320, file_count=6, files=["a.py"] * 6, available=True),
+        ):
+            need_big, _ = should_run_supplementary_full_audit(
+                cfg, worktree=Path("."), head_sha="3" * 40, current_plan=p2, last_full_high_sha="1" * 40, extra_full_audits_used=0
+            )
+            need_capped, _ = should_run_supplementary_full_audit(
+                cfg, worktree=Path("."), head_sha="4" * 40, current_plan=p2, last_full_high_sha="3" * 40, extra_full_audits_used=1
+            )
+        self.assertTrue(need_big)
+        self.assertFalse(need_capped)
+
+    def test_orchestrator_three_ai_flow_defers_edge_p2_and_passes(self) -> None:
+        from mr_loop.arbiter import DiffStats
+        from mr_loop.feishu import format_mr_notification
+        from mr_loop.server import WorkbenchManager
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = LoopConfig(
+                review_mode="local",
+                state_dir=tmp,
+                max_rounds=5,
+                fixer="agy",
+                r1_full_high_enabled=True,
+                final_full_audit_enabled=True,
+                final_audit_effort="high",
+                arbiter_enabled=True,
+                arbiter_tool="agy",
+                feishu_notify_enabled=False,
+            )
+            sha1, sha2, base_sha = "1" * 40, "2" * 40, "0" * 40
+            meta1 = MrMeta(iid=404, title="Three AI Flow", source_branch="feat/3ai", target_branch="master", head_sha=sha1)
+            meta2 = MrMeta(iid=404, title="Three AI Flow", source_branch="feat/3ai", target_branch="master", head_sha=sha2)
+            syncs = [
+                SyncResult("/rev/mr-404", "/rev/mr-404", "/rev/mr-404/repo", sha1, base_sha, sha1),
+                SyncResult("/rev/mr-404", "/rev/mr-404", "/rev/mr-404/repo", sha2, base_sha, sha2),
+            ]
+            # R1 upfront high full audit finds 1 real P1 + 1 over-defensive P2
+            reviews = [
+                (
+                    ReviewResult(
+                        "FAIL",
+                        sha1,
+                        "R1 全量发现 1 P1 + 1 P2",
+                        [
+                            ReviewIssue("R1-01", "P1", "core.py", 12, "空指针崩溃", "detail", "fix"),
+                            ReviewIssue("R1-02", "P2", "backfill.py", 88, "极端 IPv6 组合假设", "detail", "fix"),
+                        ],
+                    ),
+                    "raw-r1",
+                    "/r1.json",
+                ),
+                (ReviewResult("PASS", sha2, "R2 验收通过", []), "raw-r2", "/r2.json"),
+            ]
+            arbiter_resp = json.dumps(
+                {
+                    "summary": "保留 P1 必修，降级备案 1 项过度防御 P2",
+                    "decisions": [
+                        {
+                            "id": "R1-02",
+                            "action": "DEFER",
+                            "category": "over_defensive_edge",
+                            "confidence": "high",
+                            "reason": "过度防御极端假设",
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            )
+
+            seen_fixer_issue_ids: list[str] = []
+
+            def fake_fixer(_cfg, _meta, _rnd, _wt, _sha, rev_res, **_kw):
+                seen_fixer_issue_ids.extend([i.id for i in rev_res.issues])
+                return (FixOutcome("agy", "conv-404", sha1, sha2, True, "fixed P1", "fixlog"), "prompt")
+
+            with (
+                patch("mr_loop.reviewer.LocalReviewClient.fetch_mr_meta", side_effect=[meta1, meta2]),
+                patch("mr_loop.orchestrator.resolve_local_worktree", return_value=Path(tmp)),
+                patch("mr_loop.reviewer.LocalReviewClient.sync_review_worktree", side_effect=syncs),
+                patch("mr_loop.reviewer.LocalReviewClient.run_cx_review", side_effect=reviews),
+                patch("mr_loop.reviewer.LocalReviewClient.write_review_markdown"),
+                patch("mr_loop.arbiter._invoke_arbiter_cli", return_value=(arbiter_resp, "arbiter-raw")),
+                patch("mr_loop.arbiter.compute_git_diff_stats", side_effect=[
+                    DiffStats(total_lines=200, file_count=4, files=["core.py"], available=True),  # R1
+                    DiffStats(total_lines=20, file_count=1, files=["core.py"], available=True),   # R2 inc
+                    DiffStats(total_lines=20, file_count=1, files=["core.py"], available=True),   # cum since R1
+                ]),
+                patch("mr_loop.orchestrator.run_local_fixer", side_effect=fake_fixer),
+            ):
+                st = run_mr_loop(cfg, MrTarget(iid=404))
+
+            self.assertEqual(st.status, "PASSED")
+            self.assertEqual(st.current_round, 2)
+            self.assertEqual(seen_fixer_issue_ids, ["R1-01"])  # Deferred P2 was NOT sent to fixer!
+            self.assertEqual(len(st.deferred_issues), 1)
+            self.assertEqual(st.deferred_issues[0]["id"], "R1-02")
+            self.assertIn("备案边缘项", format_mr_notification(st))
+
+            # Recall deferred issue removes it and sends message
+            mgr = WorkbenchManager(cfg)
+            with patch.object(mgr, "send_user_message", return_value={"mode": "started"}) as mock_send:
+                mgr.recall_deferred_issue(404, issue_id="R1-02")
+            mock_send.assert_called_once()
+            reloaded = MrRunState.load(cfg.runs_path, 404)
+            self.assertEqual(reloaded.deferred_issues, [])
 
 
 if __name__ == "__main__":

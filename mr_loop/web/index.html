@@ -224,18 +224,40 @@
             </select>
           </div>
           <div class="form-field">
-            <label class="field-label" for="set-review-effort">Codex 推理强度</label>
+            <label class="field-label" for="set-review-effort">增量复审强度</label>
             <select id="set-review-effort" name="review_effort" class="control-select">
-              <option value="medium">medium（推荐，快 2-3 倍）</option>
+              <option value="medium">medium（推荐，2-3 分钟）</option>
               <option value="high">high（最慢，深度最高）</option>
               <option value="low">low（最快，轻量）</option>
             </select>
           </div>
         </div>
+        <div class="field-two-col">
+          <div class="form-field">
+            <label class="field-label" for="set-arbiter-tool">独立裁决 AI (Arbiter)</label>
+            <select id="set-arbiter-tool" name="arbiter_tool" class="control-select">
+              <option value="agy">agy（推荐，与 Codex 异构）</option>
+              <option value="claude">claude</option>
+              <option value="codex">codex</option>
+            </select>
+          </div>
+          <div class="form-field">
+            <label class="field-label" for="set-max-extra-full">补充全量终审上限</label>
+            <input id="set-max-extra-full" name="max_extra_full_audits" type="number" min="0" max="3" class="control-input">
+          </div>
+        </div>
         <div class="form-checks">
           <label class="check-row">
+            <input name="arbiter_enabled" type="checkbox">
+            <span>启用独立裁决 AI（P0/P1 硬锁必修，过滤套娃 P2 并备案可退回）</span>
+          </label>
+          <label class="check-row">
+            <input name="r1_full_high_enabled" type="checkbox">
+            <span>首轮 R1 前置 high 全量深审（一次性挖全，减少后续大改）</span>
+          </label>
+          <label class="check-row">
             <input name="final_full_audit_enabled" type="checkbox">
-            <span>放行前强制执行一轮 high 全量终审（防增量漏检，推荐）</span>
+            <span>修复扩散较大或未做过全量深审时，通过前补充 1 次 high 全量终审</span>
           </label>
           <label class="check-row">
             <input name="reuse_fix_session" type="checkbox">

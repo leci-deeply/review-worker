@@ -202,9 +202,11 @@
           .join("")}</div>`;
       }
 
+      const logKind = (evt.log_ref && evt.log_ref.kind) || "review";
+      const logLabel = logKind === "final_review" ? `R${evt.log_ref.round} 最终全量终审日志` : `R${evt.log_ref.round} Codex 审查日志`;
       const logBtn = evt.log_ref && evt.log_ref.round
         ? `<div class="inline-log">
-            <button type="button" class="btn-link" data-load-log='{"kind":"review","round":${evt.log_ref.round},"label":"R${evt.log_ref.round} Codex 审查日志"}'>在右侧查看 R${evt.log_ref.round} 审查日志</button>
+            <button type="button" class="btn-link" data-load-log='${esc(JSON.stringify({ kind: logKind, round: evt.log_ref.round, label: logLabel }))}'>在右侧查看 ${esc(logLabel)}</button>
           </div>`
         : "";
 
@@ -221,6 +223,65 @@
           </div>
           <div class="feed-body">${esc(evt.body || "")}</div>
           ${issuesHtml}
+          ${logBtn}
+        </article>`;
+    }
+
+    if (evt.kind === "arbiter") {
+      const vBadge =
+        evt.verdict === "PASS"
+          ? `<span class="badge badge-passed">可收敛放行</span>`
+          : evt.verdict === "BLOCKED"
+            ? `<span class="badge badge-blocked">需人工拍板</span>`
+            : `<span class="badge badge-running">已分诊转修</span>`;
+      let decHtml = "";
+      if (evt.issues && evt.issues.length) {
+        decHtml = `<div class="issue-list">${evt.issues
+          .map((is) => {
+            const loc = is.line > 0 ? `${is.file}:${is.line}` : is.file;
+            const act = String(is.arbiter_action || "FIX").toUpperCase();
+            const actBadge =
+              act === "DEFER"
+                ? `<span class="badge badge-idle">降级备案</span>`
+                : act === "ESCALATE"
+                  ? `<span class="badge badge-blocked">交人拍板</span>`
+                  : `<span class="badge badge-failed">必修</span>`;
+            const recallBtn =
+              act === "DEFER"
+                ? `<button type="button" class="btn-link" data-recall-deferred='${esc(JSON.stringify({ id: is.id || "", file: is.file || "", title: is.title || "" }))}'>退回必修</button>`
+                : "";
+            return `
+              <div class="issue-row">
+                <div class="issue-row-head">
+                  ${actBadge}
+                  <span class="sev sev-${esc(is.severity || "P2")}">${esc(is.severity || "P2")}</span>
+                  <span class="issue-row-title">${esc(is.id ? `${is.id} · ` : "")}${esc(is.title)}</span>
+                  <span class="issue-row-loc">${esc(loc || "")}</span>
+                  ${recallBtn}
+                </div>
+                <p class="issue-row-text">${esc(is.detail || "")}</p>
+              </div>`;
+          })
+          .join("")}</div>`;
+      }
+      const logBtn = evt.log_ref && evt.log_ref.round
+        ? `<div class="inline-log">
+            <button type="button" class="btn-link" data-load-log='${esc(JSON.stringify({ kind: evt.log_ref.kind || "arbiter", round: evt.log_ref.round, label: `R${evt.log_ref.round} 裁决 AI 日志` }))}'>在右侧查看裁决日志</button>
+          </div>`
+        : "";
+      return `
+        <article class="feed-card role-arbiter kind-arbiter">
+          <div class="feed-head">
+            <div class="feed-title-wrap">
+              <span class="feed-title">${esc(evt.title)}</span>
+              ${vBadge}
+              ${shaBadge}
+              ${durBadge}
+            </div>
+            <span class="feed-time">${esc(formatTime(evt.ts))}</span>
+          </div>
+          <div class="feed-body">${esc(evt.body || "")}</div>
+          ${decHtml}
           ${logBtn}
         </article>`;
     }
@@ -656,6 +717,23 @@
     if (logBtn && state.selectedIid) {
       state.customLogSpec = JSON.parse(logBtn.dataset.loadLog);
       toggleLogPane(true);
+      return;
+    }
+    const recallBtn = e.target.closest("[data-recall-deferred]");
+    if (recallBtn && state.selectedIid) {
+      const spec = JSON.parse(recallBtn.dataset.recallDeferred);
+      recallBtn.disabled = true;
+      try {
+        const res = await api(`/api/mrs/${state.selectedIid}/recall-deferred`, {
+          method: "POST",
+          body: JSON.stringify({ ...spec, fixer: state.fixer }),
+        });
+        showToast(res.mode === "queued" ? "已退回必修并加入排队" : `已退回必修并发送给 ${state.fixer}`);
+      } catch (err) {
+        showToast(err.message);
+      } finally {
+        recallBtn.disabled = false;
+      }
     }
   });
 
@@ -856,6 +934,10 @@
       f.max_rounds.value = s.max_rounds || 5;
       f.review_sandbox.value = s.review_sandbox || "workspace-write";
       f.review_effort.value = s.review_effort || "medium";
+      f.arbiter_tool.value = s.arbiter_tool || "agy";
+      f.max_extra_full_audits.value = s.max_extra_full_audits ?? 1;
+      f.arbiter_enabled.checked = s.arbiter_enabled !== false;
+      f.r1_full_high_enabled.checked = s.r1_full_high_enabled !== false;
       f.final_full_audit_enabled.checked = s.final_full_audit_enabled !== false;
       f.reuse_fix_session.checked = s.reuse_fix_session !== false;
       f.unsafe_skip_permissions.checked = !!s.unsafe_skip_permissions;
@@ -901,6 +983,10 @@
           max_rounds: Number(f.max_rounds.value),
           review_sandbox: f.review_sandbox.value,
           review_effort: f.review_effort.value,
+          arbiter_tool: f.arbiter_tool.value,
+          max_extra_full_audits: Number(f.max_extra_full_audits.value),
+          arbiter_enabled: f.arbiter_enabled.checked,
+          r1_full_high_enabled: f.r1_full_high_enabled.checked,
           final_full_audit_enabled: f.final_full_audit_enabled.checked,
           reuse_fix_session: f.reuse_fix_session.checked,
           unsafe_skip_permissions: f.unsafe_skip_permissions.checked,

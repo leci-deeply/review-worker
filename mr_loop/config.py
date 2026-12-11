@@ -43,11 +43,18 @@ class LoopConfig:
     # Review settings (Codex)
     review_sandbox: str = "workspace-write"  # read-only | workspace-write
     review_model: str = ""
-    review_effort: str = "medium"  # low | medium | high (used for R1 and incremental rounds)
-    final_full_audit_enabled: bool = True  # Require a high-effort full base..HEAD audit before PASSED
+    review_effort: str = "medium"  # low | medium | high (used for incremental targeted rounds)
+    r1_full_high_enabled: bool = True  # Run high-effort full audit upfront on R1 (unless tiny MR)
+    final_full_audit_enabled: bool = True  # Run supplementary high-effort full audit if needed before PASSED
     final_audit_effort: str = "high"  # low | medium | high
+    max_extra_full_audits: int = 1  # Hard cap on supplementary full audits per MR
     review_extra_instructions: str = ""
     fail_on: list[str] = field(default_factory=lambda: ["P0", "P1", "P2"])
+
+    # Independent Arbiter AI settings (triages P2s with hard P0/P1 guardrails)
+    arbiter_enabled: bool = True
+    arbiter_tool: str = "agy"  # agy | claude | codex
+    arbiter_timeout: int = 180
 
     # Fixer settings (agy | claude | codex | cz)
     fixer: str = "claude"

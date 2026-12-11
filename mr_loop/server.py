@@ -125,8 +125,12 @@ class WorkbenchManager:
                 "unsafe_skip_permissions": self.config.unsafe_skip_permissions,
                 "review_sandbox": self.config.review_sandbox,
                 "review_effort": self.config.review_effort,
+                "r1_full_high_enabled": self.config.r1_full_high_enabled,
                 "final_full_audit_enabled": self.config.final_full_audit_enabled,
                 "final_audit_effort": self.config.final_audit_effort,
+                "max_extra_full_audits": self.config.max_extra_full_audits,
+                "arbiter_enabled": self.config.arbiter_enabled,
+                "arbiter_tool": self.config.arbiter_tool,
                 "feishu_notify_enabled": self.config.feishu_notify_enabled,
                 "fail_on": self.config.fail_on,
                 "local_repo": self.config.local_repo,
@@ -158,10 +162,18 @@ class WorkbenchManager:
                 self.config.review_sandbox = patch["review_sandbox"]
             if "review_effort" in patch and patch["review_effort"] in ("low", "medium", "high"):
                 self.config.review_effort = patch["review_effort"]
+            if "r1_full_high_enabled" in patch:
+                self.config.r1_full_high_enabled = bool(patch["r1_full_high_enabled"])
             if "final_full_audit_enabled" in patch:
                 self.config.final_full_audit_enabled = bool(patch["final_full_audit_enabled"])
             if "final_audit_effort" in patch and patch["final_audit_effort"] in ("low", "medium", "high"):
                 self.config.final_audit_effort = patch["final_audit_effort"]
+            if "max_extra_full_audits" in patch:
+                self.config.max_extra_full_audits = max(0, min(int(patch["max_extra_full_audits"]), 3))
+            if "arbiter_enabled" in patch:
+                self.config.arbiter_enabled = bool(patch["arbiter_enabled"])
+            if "arbiter_tool" in patch and patch["arbiter_tool"] in ("agy", "claude", "codex"):
+                self.config.arbiter_tool = patch["arbiter_tool"]
             if "feishu_notify_enabled" in patch:
                 self.config.feishu_notify_enabled = bool(patch["feishu_notify_enabled"])
             if "default_author" in patch:
@@ -413,6 +425,10 @@ class WorkbenchManager:
             target = mr_dir / f"round-{round_num}" / "review_raw.log"
         elif kind == "final_review" and round_num > 0:
             target = mr_dir / f"round-{round_num}" / "final_review_raw.log"
+        elif kind == "arbiter" and round_num > 0:
+            target = mr_dir / f"round-{round_num}" / "arbiter_raw.log"
+        elif kind == "final_arbiter" and round_num > 0:
+            target = mr_dir / f"round-{round_num}" / "final_arbiter_raw.log"
         elif kind == "fix" and round_num > 0:
             target = mr_dir / f"round-{round_num}" / "fix_raw.log"
         else:
@@ -561,6 +577,51 @@ class WorkbenchManager:
             user_message=text,
         )
         return {"mode": "started", "mr_iid": iid, **res}
+
+    def recall_deferred_issue(
+        self,
+        iid: int,
+        *,
+        issue_id: str = "",
+        file: str = "",
+        title: str = "",
+        fixer: str | None = None,
+    ) -> dict[str, Any]:
+        """Remove a previously deferred issue and send it back to local fixer immediately."""
+        st = MrRunState.load(self.config.runs_path, iid)
+        if not st:
+            raise ValueError(f"未找到 MR !{iid} 的状态记录")
+
+        recalled: dict[str, Any] | None = None
+        remaining: list[dict[str, Any]] = []
+        for item in st.deferred_issues:
+            matched = (
+                (issue_id and str(item.get("id", "")) == issue_id)
+                or (file and title and str(item.get("file", "")) == file and str(item.get("title", "")) == title)
+            )
+            if matched and recalled is None:
+                recalled = item
+            else:
+                remaining.append(item)
+
+        if recalled is not None:
+            st.deferred_issues = remaining
+            st.save(self.config.runs_path)
+            self._on_loop_event(iid, "state", st.to_dict())
+
+        loc = ""
+        if recalled:
+            loc = f"{recalled.get('file', '')}:{recalled.get('line', 0)}" if recalled.get("line") else str(recalled.get("file", ""))
+            msg = (
+                f"人工推翻了裁决降级，请修复以下问题并补充回归测试后提交推送：\n"
+                f"- [{recalled.get('severity', 'P2')}] {loc} {recalled.get('title', '')}\n"
+                f"  详情：{recalled.get('detail', '')}\n"
+                f"  建议：{recalled.get('suggestion', '')}"
+            )
+        else:
+            msg = f"请修复此前被降级的问题：{file} {title}".strip()
+
+        return self.send_user_message(iid, msg, fixer=fixer)
 
     def stop_mr(self, iid: int) -> dict[str, Any]:
         stop_file = self.config.runs_path / f"mr-{iid}" / "STOP"
@@ -773,6 +834,19 @@ def make_handler(manager: WorkbenchManager) -> type[BaseHTTPRequestHandler]:
                     return
                 if action == "stop":
                     self._send_json(manager.stop_mr(iid))
+                    return
+                if action == "recall-deferred":
+                    try:
+                        res = manager.recall_deferred_issue(
+                            iid,
+                            issue_id=str(body.get("id") or ""),
+                            file=str(body.get("file") or ""),
+                            title=str(body.get("title") or ""),
+                            fixer=body.get("fixer"),
+                        )
+                        self._send_json(res)
+                    except ValueError as exc:
+                        self._send_json({"error": str(exc)}, status=400)
                     return
                 if action == "review":
                     res = manager.start_mrs(

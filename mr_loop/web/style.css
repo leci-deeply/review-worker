@@ -661,6 +661,7 @@ html, body {
 }
 
 .feed-card.role-cx { border-left: 4px solid var(--ui-brand); }
+.feed-card.role-arbiter { border-left: 4px solid var(--ui-warning); background: #fffdf8; }
 .feed-card.role-fixer { border-left: 4px solid var(--ui-info); }
 .feed-card.role-user {
   align-self: flex-end;

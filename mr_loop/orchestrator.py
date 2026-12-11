@@ -9,6 +9,13 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from .arbiter import (
+    ArbiterOutcome,
+    DiffStats,
+    plan_review_strategy,
+    run_arbiter_triage,
+    should_run_supplementary_full_audit,
+)
 from .config import LoopConfig
 from .feishu import NOTIFY_STATUSES, notify_mr_finished
 from .local_fixer import LocalBlockedError, LocalFixError, resolve_local_worktree, run_local_fixer
@@ -147,6 +154,14 @@ def write_mr_summary_md(state: MrRunState, runs_dir: Path) -> Path:
         lines.append(
             f"| R{rec.round_num} | `{sha_before}` | `{rec.review_verdict or '-'}` | {cnt} | `{sha_after}` | `{rec.outcome or '-'}` | {note} |"
         )
+    if state.deferred_issues:
+        lines.extend(["", "## 裁决降级备案项（非阻断，可在工作台退回必修）", ""])
+        for idx, item in enumerate(state.deferred_issues, 1):
+            loc = f"`{item.get('file', '')}:{item.get('line', 0)}`" if item.get("line") else f"`{item.get('file', '')}`"
+            lines.append(
+                f"{idx}. **[{item.get('severity', 'P2')}] {item.get('title', '')}** — {loc} "
+                f"（R{item.get('round_num', '-')}, `{item.get('category', '')}`：{item.get('reason', '')}）"
+            )
     lines.append("")
     summary_path.write_text("\n".join(lines), encoding="utf-8")
     return summary_path
@@ -401,6 +416,13 @@ def run_mr_loop(
                 except Exception:
                     prev_blocking_issues = []
 
+        # Backfill last_full_high_sha from timeline for older saved states
+        if not state.last_full_high_sha and state.timeline:
+            for ev in reversed(state.timeline):
+                if ev.get("kind") == "review" and "最终全量终审" in str(ev.get("title") or "") and ev.get("sha"):
+                    state.last_full_high_sha = str(ev["sha"])
+                    break
+
         for round_num in range(start_round, end_round + 1):
             if _is_stop_requested(runs_dir, target.iid):
                 state.status = "STOPPED"
@@ -465,163 +487,113 @@ def run_mr_loop(
                 fixer_tool=config.fixer,
             )
 
-            # Node 4: D1_REVIEW (fresh ephemeral Codex session; R1=full, R2+=focused incremental)
-            is_incremental = bool(prev_reviewed_sha and prev_reviewed_sha != sync.head_sha)
-            review_kind = "incremental" if is_incremental else "full"
-            review_mode_label = "定向增量复审" if is_incremental else "全量审查"
-            state.phase = "REVIEWING"
-            state.set_node("D1_REVIEW", "running", f"{reviewer_tag} {review_mode_label} {sync.head_sha[:8]}")
-            save_and_notify(state)
-            emit(
-                f"R{round_num}: 启动全新独立 {reviewer_tag} 会话（{review_mode_label}，effort={config.review_effort}）"
-                f"审查 {sync.head_sha[:10]}..."
-            )
-
             codex_live_path = mr_dir / "codex-live.log"
-            header_line = (
-                f"=== [R{round_num}] {reviewer_tag} 独立{review_mode_label} {sync.head_sha[:10]} "
-                f"(effort={config.review_effort}, {sync.repo_dir}) ==="
-            )
-            with open(codex_live_path, "a", encoding="utf-8") as cf:
-                cf.write("\n" + header_line + "\n")
-            notify("codex_log", {"mr_iid": target.iid, "line": header_line})
 
             def _stream_codex_line(line: str) -> None:
                 with open(codex_live_path, "a", encoding="utf-8") as cf:
                     cf.write(line + "\n")
                 notify("codex_log", {"mr_iid": target.iid, "line": line})
 
-            review_result, review_raw_log, _remote_json = reviewer.run_cx_review(
-                meta,
-                round_num,
-                sync,
-                prev_reviewed_sha=prev_reviewed_sha if is_incremental else "",
-                prev_issues=prev_blocking_issues if is_incremental else None,
-                review_kind=review_kind,
-                on_output_line=_stream_codex_line,
-            )
+            # Reuse already-completed unfixed review on the exact same SHA when resuming from STOPPED/MAX_ROUNDS
+            reused_review: ReviewResult | None = None
+            if round_num == start_round and state.rounds:
+                last_rec = state.rounds[-1]
+                if (
+                    not last_rec.head_sha_after
+                    and last_rec.head_sha_before == sync.head_sha
+                    and last_rec.outcome in ("STOPPED", "MAX_ROUNDS")
+                    and last_rec.review_result_path
+                ):
+                    rp = Path(last_rec.review_result_path)
+                    if rp.is_file():
+                        try:
+                            cand = ReviewResult.from_dict(json.loads(rp.read_text(encoding="utf-8")))
+                            if cand.verdict == "FAIL" and cand.blocking_issues(config.fail_on):
+                                reused_review = cand
+                        except Exception:
+                            reused_review = None
 
-            review_json_path = round_dir / "review_result.json"
-            review_raw_path = round_dir / "review_raw.log"
-            review_md_path = round_dir / "review_report.md"
-            atomic_write_json(review_json_path, asdict(review_result))
-            review_raw_path.write_text(review_raw_log, encoding="utf-8")
-            report_md = render_round_report_md(
-                meta,
-                round_num,
-                sync.head_sha,
-                sync.base_sha,
-                sync.review_dir,
-                review_result,
-                config.fail_on,
-            )
-            review_md_path.write_text(report_md, encoding="utf-8")
-            reviewer.write_review_markdown(f"{sync.artifacts_dir}/round-{round_num}-review.md", report_md)
-
-            counts = review_result.severity_counts()
-            blocking = review_result.blocking_issues(config.fail_on)
-            fingerprint = review_result.fingerprint(config.fail_on)
-
-            rec.review_verdict = review_result.verdict
-            rec.review_summary = review_result.summary
-            rec.severity_counts = counts
-            rec.blocking_fingerprint = fingerprint
-            rec.review_result_path = str(review_json_path)
-            rec.review_report_path = str(review_md_path)
-
-            state.last_verdict = review_result.verdict
-            state.last_counts = counts
-            state.set_node(
-                "D1_REVIEW",
-                "done",
-                f"{review_result.verdict} (P0:{counts['P0']} P1:{counts['P1']} P2:{counts['P2']})",
-            )
-            state.append_timeline(
-                role="cx",
-                kind="review",
-                title=f"{reviewer_tag} · R{round_num} {review_mode_label}",
-                body=review_result.summary,
-                round_num=round_num,
-                sha=sync.head_sha,
-                verdict=review_result.verdict,
-                counts=counts,
-                issues=[asdict(i) for i in review_result.issues],
-                checks_run=review_result.checks_run,
-                log_ref={"round": round_num, "kind": "review"},
-            )
-            emit(
-                f"R{round_num}: Review 结论={review_result.verdict} "
-                f"(P0={counts['P0']} P1={counts['P1']} P2={counts['P2']} P3={counts['P3']})"
-            )
-
-            # Node 5: JUDGE
-            state.set_node("JUDGE", "running", "裁决 P0/P1/P2 与熔断规则")
-            save_and_notify(state)
-
-            queued_notes = _consume_queued()
-
-            # Mandatory Final Full Audit Gate:
-            # Whenever an incremental or lower-effort review passes, run one fresh high-effort
-            # full base..HEAD audit with empirical verification before allowing PASSED.
-            final_audit_ran = False
-            final_effort = config.final_audit_effort or config.review_effort
-            needs_final_audit = (
-                config.final_full_audit_enabled
-                and review_result.verdict == "PASS"
-                and not blocking
-                and not queued_notes
-                and (is_incremental or config.review_effort != final_effort)
-            )
-            if needs_final_audit:
-                if _is_stop_requested(runs_dir, target.iid):
-                    rec.outcome = "STOPPED"
-                    rec.finished_at = utc_now_iso()
-                    rec.note = "收到用户停止信号，未进入最终全量终审"
-                    state.rounds.append(rec)
-                    state.status = "STOPPED"
-                    state.phase = "DONE"
-                    state.stop_reason = rec.note
-                    state.set_node("JUDGE", "blocked", "已停止")
-                    state.append_timeline(role="system", kind="blocked", title="已手动停止", body=rec.note, round_num=round_num)
-                    save_and_notify(state)
-                    write_mr_summary_md(state, runs_dir)
-                    emit(state.stop_reason)
-                    return finish_run(state)
-
-                final_audit_ran = True
+            if reused_review is not None:
+                plan = plan_review_strategy(
+                    config,
+                    worktree=worktree,
+                    base_sha=sync.base_sha,
+                    head_sha=sync.head_sha,
+                    prev_reviewed_sha="",
+                    round_num=round_num,
+                )
+                rec.review_tier = "REUSED_PRIOR_REVIEW"
+                review_result = reused_review
+                prev_fingerprint = []  # Avoid false oscillation against the exact review we just resumed
+                review_json_path = round_dir / "review_result.json"
+                atomic_write_json(review_json_path, asdict(review_result))
+                counts = review_result.severity_counts()
+                blocking = review_result.blocking_issues(config.fail_on)
+                fingerprint = review_result.fingerprint(config.fail_on)
+                rec.review_verdict = review_result.verdict
+                rec.review_summary = review_result.summary
+                rec.severity_counts = counts
+                rec.blocking_fingerprint = fingerprint
+                rec.review_result_path = str(review_json_path)
+                state.last_verdict = review_result.verdict
+                state.last_counts = counts
+                state.set_node(
+                    "D1_REVIEW",
+                    "done",
+                    f"复用上轮结果 (P0:{counts['P0']} P1:{counts['P1']} P2:{counts['P2']})",
+                )
+                emit(
+                    f"R{round_num}: 提交 {sync.head_sha[:10]} 已在上轮完成审查且尚未修复，"
+                    f"跳过重复审查，直接交裁决 AI 分诊 ({len(blocking)} 项)..."
+                )
+            else:
+                # Node 4: D1_REVIEW (tiered fresh ephemeral Codex session via strategy planner)
+                plan = plan_review_strategy(
+                    config,
+                    worktree=worktree,
+                    base_sha=sync.base_sha,
+                    head_sha=sync.head_sha,
+                    prev_reviewed_sha=prev_reviewed_sha,
+                    round_num=round_num,
+                )
+                rec.review_tier = plan.tier
                 state.phase = "REVIEWING"
-                state.set_node("D1_REVIEW", "running", f"{reviewer_tag} 终审全量复核 {sync.head_sha[:8]}")
-                state.set_node("JUDGE", "pending", "等待终审全量复核")
+                state.set_node("D1_REVIEW", "running", f"{reviewer_tag} {plan.label} ({plan.effort}) {sync.head_sha[:8]}")
                 save_and_notify(state)
                 emit(
-                    f"R{round_num}: {review_mode_label}通过，启动最终全量终审（base..HEAD，effort={final_effort}）"
-                    f"复核 {sync.head_sha[:10]}..."
+                    f"R{round_num}: 策略路由={plan.tier}（{plan.reason}）→ "
+                    f"启动全新独立 {reviewer_tag} 会话（{plan.label}，effort={plan.effort}）审查 {sync.head_sha[:10]}..."
                 )
 
-                final_header = (
-                    f"=== [R{round_num}-FINAL] {reviewer_tag} 最终全量终审 {sync.head_sha[:10]} "
-                    f"(effort={final_effort}, {sync.repo_dir}) ==="
+                header_line = (
+                    f"=== [R{round_num}] {reviewer_tag} 独立{plan.label} {sync.head_sha[:10]} "
+                    f"(tier={plan.tier}, effort={plan.effort}, {sync.repo_dir}) ==="
                 )
                 with open(codex_live_path, "a", encoding="utf-8") as cf:
-                    cf.write("\n" + final_header + "\n")
-                notify("codex_log", {"mr_iid": target.iid, "line": final_header})
+                    cf.write("\n" + header_line + "\n")
+                notify("codex_log", {"mr_iid": target.iid, "line": header_line})
 
-                review_result, final_raw_log, _final_remote_json = reviewer.run_cx_review(
+                review_result, review_raw_log, _remote_json = reviewer.run_cx_review(
                     meta,
                     round_num,
                     sync,
-                    review_kind="final_full",
-                    effort_override=final_effort,
-                    artifact_tag="final",
+                    prev_reviewed_sha=prev_reviewed_sha if plan.review_kind == "incremental" else "",
+                    prev_issues=prev_blocking_issues if plan.review_kind == "incremental" else None,
+                    review_kind=plan.review_kind,
+                    effort_override=plan.effort,
+                    deferred_issues=state.deferred_issues or None,
                     on_output_line=_stream_codex_line,
                 )
 
-                final_json_path = round_dir / "final_review_result.json"
-                final_raw_path = round_dir / "final_review_raw.log"
-                final_md_path = round_dir / "final_review_report.md"
-                atomic_write_json(final_json_path, asdict(review_result))
-                final_raw_path.write_text(final_raw_log, encoding="utf-8")
-                final_report_md = render_round_report_md(
+                if plan.tier == "L3_FULL_HIGH" and review_result.verdict != "BLOCKED":
+                    state.last_full_high_sha = sync.head_sha
+
+                review_json_path = round_dir / "review_result.json"
+                review_raw_path = round_dir / "review_raw.log"
+                review_md_path = round_dir / "review_report.md"
+                atomic_write_json(review_json_path, asdict(review_result))
+                review_raw_path.write_text(review_raw_log, encoding="utf-8")
+                report_md = render_round_report_md(
                     meta,
                     round_num,
                     sync.head_sha,
@@ -629,10 +601,10 @@ def run_mr_loop(
                     sync.review_dir,
                     review_result,
                     config.fail_on,
-                    title_label="最终全量终审",
+                    title_label=plan.label,
                 )
-                final_md_path.write_text(final_report_md, encoding="utf-8")
-                reviewer.write_review_markdown(f"{sync.artifacts_dir}/round-{round_num}-final-review.md", final_report_md)
+                review_md_path.write_text(report_md, encoding="utf-8")
+                reviewer.write_review_markdown(f"{sync.artifacts_dir}/round-{round_num}-review.md", report_md)
 
                 counts = review_result.severity_counts()
                 blocking = review_result.blocking_issues(config.fail_on)
@@ -642,20 +614,20 @@ def run_mr_loop(
                 rec.review_summary = review_result.summary
                 rec.severity_counts = counts
                 rec.blocking_fingerprint = fingerprint
-                rec.review_result_path = str(final_json_path)
-                rec.review_report_path = str(final_md_path)
+                rec.review_result_path = str(review_json_path)
+                rec.review_report_path = str(review_md_path)
 
                 state.last_verdict = review_result.verdict
                 state.last_counts = counts
                 state.set_node(
                     "D1_REVIEW",
                     "done",
-                    f"终审 {review_result.verdict} (P0:{counts['P0']} P1:{counts['P1']} P2:{counts['P2']})",
+                    f"{review_result.verdict} (P0:{counts['P0']} P1:{counts['P1']} P2:{counts['P2']})",
                 )
                 state.append_timeline(
                     role="cx",
                     kind="review",
-                    title=f"{reviewer_tag} · R{round_num} 最终全量终审 (effort={final_effort})",
+                    title=f"{reviewer_tag} · R{round_num} {plan.label} ({plan.effort})",
                     body=review_result.summary,
                     round_num=round_num,
                     sha=sync.head_sha,
@@ -663,19 +635,264 @@ def run_mr_loop(
                     counts=counts,
                     issues=[asdict(i) for i in review_result.issues],
                     checks_run=review_result.checks_run,
-                    log_ref={"round": round_num, "kind": "final_review"},
+                    log_ref={"round": round_num, "kind": "review"},
                 )
                 emit(
-                    f"R{round_num}: 最终全量终审结论={review_result.verdict} "
+                    f"R{round_num}: Review 结论={review_result.verdict} "
                     f"(P0={counts['P0']} P1={counts['P1']} P2={counts['P2']} P3={counts['P3']})"
                 )
 
-                state.set_node("JUDGE", "running", "终审结果裁决与最新提交核验")
-                save_and_notify(state)
-                queued_notes.extend(_consume_queued())
+            # Node 5: JUDGE (Independent Arbiter AI with hard P0/P1 guardrails + supplementary full audit router)
+            state.set_node("JUDGE", "running", "裁决 AI 分诊 P0/P1/P2 与收敛门禁")
+            save_and_notify(state)
 
-            # Decision gate 1: PASS (only pass if no queued user modification pending AND GitLab HEAD still matches)
-            if review_result.verdict == "PASS" and not blocking and not queued_notes:
+            def _apply_arbiter(
+                cur_review: ReviewResult,
+                cur_stats: DiffStats,
+                file_prefix: str = "",
+            ) -> tuple[ReviewResult, list[Any], list[Any], list[str], dict[str, int]]:
+                raw_blocking = cur_review.blocking_issues(config.fail_on)
+                if cur_review.verdict == "BLOCKED" or not raw_blocking:
+                    return (
+                        cur_review,
+                        raw_blocking,
+                        [],
+                        cur_review.fingerprint(config.fail_on),
+                        cur_review.severity_counts(),
+                    )
+
+                arb = run_arbiter_triage(
+                    config,
+                    meta,
+                    round_num,
+                    sync.head_sha,
+                    cur_review,
+                    rounds=state.rounds,
+                    prior_deferred=state.deferred_issues,
+                    diff_stats=cur_stats,
+                    sandbox_cwd=round_dir,
+                )
+
+                if arb.used_llm:
+                    arb_json_path = round_dir / f"{file_prefix}arbiter_result.json"
+                    arb_log_path = round_dir / f"{file_prefix}arbiter_raw.log"
+                    atomic_write_json(
+                        arb_json_path,
+                        {
+                            "tool": arb.tool,
+                            "summary": arb.summary,
+                            "duration_seconds": arb.duration_seconds,
+                            "warning": arb.warning,
+                            "decisions": [asdict(d) for d in arb.decisions],
+                            "deferred_issues": arb.deferred_issues,
+                        },
+                    )
+                    arb_log_path.write_text(arb.raw_log or "", encoding="utf-8")
+
+                # Persist newly deferred items (dedup by file + title)
+                existing_keys = {(str(d.get("file", "")), str(d.get("title", ""))) for d in state.deferred_issues}
+                for d_item in arb.deferred_issues:
+                    k = (str(d_item.get("file", "")), str(d_item.get("title", "")))
+                    if k not in existing_keys:
+                        state.deferred_issues.append(d_item)
+                        existing_keys.add(k)
+
+                if arb.used_llm or arb.deferred_issues or arb.escalate_issues:
+                    issue_by_id = {i.id: i for i in cur_review.issues}
+                    tl_items = []
+                    for dec in arb.decisions:
+                        src_i = issue_by_id.get(dec.id)
+                        tl_items.append(
+                            {
+                                "id": dec.id,
+                                "severity": src_i.severity if src_i else "P2",
+                                "file": src_i.file if src_i else "",
+                                "line": src_i.line if src_i else 0,
+                                "title": src_i.title if src_i else dec.id,
+                                "detail": dec.reason
+                                + (f"（护栏：{dec.overridden_by_guardrail}）" if dec.overridden_by_guardrail else ""),
+                                "suggestion": f"裁决：{dec.action} ({dec.category}, confidence={dec.confidence})",
+                                "arbiter_action": dec.action,
+                                "arbiter_category": dec.category,
+                                "arbiter_confidence": dec.confidence,
+                                "needs_human_decision": dec.action == "ESCALATE",
+                            }
+                        )
+                    state.append_timeline(
+                        role="arbiter",
+                        kind="arbiter",
+                        title=f"裁决 AI ({arb.tool}) · R{round_num}" + (" 终审分诊" if file_prefix else " 分诊"),
+                        body=arb.summary + (f"\n⚠️ {arb.warning}" if arb.warning else ""),
+                        round_num=round_num,
+                        sha=sync.head_sha,
+                        verdict="PASS" if (not arb.fix_issues and not arb.escalate_issues) else ("BLOCKED" if arb.escalate_issues else "FAIL"),
+                        issues=tl_items,
+                        duration_seconds=arb.duration_seconds if arb.used_llm else None,
+                        log_ref={"round": round_num, "kind": f"{file_prefix}arbiter"} if arb.used_llm else {},
+                    )
+                    emit(
+                        f"R{round_num}: 裁决 AI ({arb.tool}) → 必修 {len(arb.fix_issues)} 项"
+                        f" / 降级备案 {len(arb.deferred_issues)} 项 / 交人拍板 {len(arb.escalate_issues)} 项"
+                        f"（{arb.summary}）"
+                    )
+
+                allowed_fail = {s.upper() for s in config.fail_on}
+                non_blocking_rest = [i for i in cur_review.issues if i.severity.upper() not in allowed_fail]
+                effective_issues = list(arb.fix_issues) + list(arb.escalate_issues) + non_blocking_rest
+                effective_verdict = (
+                    "PASS" if (not arb.fix_issues and not arb.escalate_issues) else "FAIL"
+                )
+                eff_review = ReviewResult(
+                    verdict=effective_verdict,
+                    reviewed_sha=cur_review.reviewed_sha,
+                    summary=cur_review.summary,
+                    issues=effective_issues,
+                    checks_run=cur_review.checks_run,
+                    blocked_reason=cur_review.blocked_reason,
+                )
+                if arb.deferred_issues:
+                    eff_path = round_dir / f"{file_prefix}effective_review_result.json"
+                    atomic_write_json(eff_path, asdict(eff_review))
+                    rec.review_result_path = str(eff_path)
+
+                eff_counts = eff_review.severity_counts()
+                eff_fp = eff_review.fingerprint(config.fail_on)
+                rec.review_verdict = eff_review.verdict
+                rec.severity_counts = eff_counts
+                rec.blocking_fingerprint = eff_fp
+                state.last_verdict = eff_review.verdict
+                state.last_counts = eff_counts
+                return eff_review, arb.fix_issues, arb.escalate_issues, eff_fp, eff_counts
+
+            review_result, blocking, escalate_issues, fingerprint, counts = _apply_arbiter(
+                review_result, plan.diff_stats
+            )
+            queued_notes = _consume_queued()
+
+            # Supplementary Full Audit Gate (only when needed & capped by max_extra_full_audits):
+            final_audit_ran = False
+            if review_result.verdict == "PASS" and not blocking and not escalate_issues and not queued_notes:
+                need_full, full_reason = should_run_supplementary_full_audit(
+                    config,
+                    worktree=worktree,
+                    head_sha=sync.head_sha,
+                    current_plan=plan,
+                    last_full_high_sha=state.last_full_high_sha,
+                    extra_full_audits_used=state.extra_full_audits_used,
+                )
+                emit(
+                    f"R{round_num}: 终审门禁路由 → {'触发补充全量终审' if need_full else '直接收口'}（{full_reason}）"
+                )
+                if need_full:
+                    if _is_stop_requested(runs_dir, target.iid):
+                        rec.outcome = "STOPPED"
+                        rec.finished_at = utc_now_iso()
+                        rec.note = "收到用户停止信号，未进入补充全量终审"
+                        state.rounds.append(rec)
+                        state.status = "STOPPED"
+                        state.phase = "DONE"
+                        state.stop_reason = rec.note
+                        state.set_node("JUDGE", "blocked", "已停止")
+                        state.append_timeline(role="system", kind="blocked", title="已手动停止", body=rec.note, round_num=round_num)
+                        save_and_notify(state)
+                        write_mr_summary_md(state, runs_dir)
+                        emit(state.stop_reason)
+                        return finish_run(state)
+
+                    final_audit_ran = True
+                    final_effort = config.final_audit_effort or config.review_effort
+                    rec.review_tier = "L3_FINAL_FULL"
+                    state.phase = "REVIEWING"
+                    state.set_node("D1_REVIEW", "running", f"{reviewer_tag} 终审全量复核 {sync.head_sha[:8]}")
+                    state.set_node("JUDGE", "pending", "等待终审全量复核")
+                    save_and_notify(state)
+                    emit(
+                        f"R{round_num}: 启动补充最终全量终审（base..HEAD，effort={final_effort}）"
+                        f"复核 {sync.head_sha[:10]}..."
+                    )
+
+                    final_header = (
+                        f"=== [R{round_num}-FINAL] {reviewer_tag} 最终全量终审 {sync.head_sha[:10]} "
+                        f"(effort={final_effort}, {sync.repo_dir}) ==="
+                    )
+                    with open(codex_live_path, "a", encoding="utf-8") as cf:
+                        cf.write("\n" + final_header + "\n")
+                    notify("codex_log", {"mr_iid": target.iid, "line": final_header})
+
+                    review_result, final_raw_log, _final_remote_json = reviewer.run_cx_review(
+                        meta,
+                        round_num,
+                        sync,
+                        review_kind="final_full",
+                        effort_override=final_effort,
+                        artifact_tag="final",
+                        deferred_issues=state.deferred_issues or None,
+                        on_output_line=_stream_codex_line,
+                    )
+                    if review_result.verdict != "BLOCKED":
+                        state.extra_full_audits_used += 1
+                        state.last_full_high_sha = sync.head_sha
+
+                    final_json_path = round_dir / "final_review_result.json"
+                    final_raw_path = round_dir / "final_review_raw.log"
+                    final_md_path = round_dir / "final_review_report.md"
+                    atomic_write_json(final_json_path, asdict(review_result))
+                    final_raw_path.write_text(final_raw_log, encoding="utf-8")
+                    final_report_md = render_round_report_md(
+                        meta,
+                        round_num,
+                        sync.head_sha,
+                        sync.base_sha,
+                        sync.review_dir,
+                        review_result,
+                        config.fail_on,
+                        title_label="最终全量终审",
+                    )
+                    final_md_path.write_text(final_report_md, encoding="utf-8")
+                    reviewer.write_review_markdown(f"{sync.artifacts_dir}/round-{round_num}-final-review.md", final_report_md)
+
+                    counts = review_result.severity_counts()
+                    rec.review_verdict = review_result.verdict
+                    rec.review_summary = review_result.summary
+                    rec.severity_counts = counts
+                    rec.blocking_fingerprint = review_result.fingerprint(config.fail_on)
+                    rec.review_result_path = str(final_json_path)
+                    rec.review_report_path = str(final_md_path)
+
+                    state.last_verdict = review_result.verdict
+                    state.last_counts = counts
+                    state.set_node(
+                        "D1_REVIEW",
+                        "done",
+                        f"终审 {review_result.verdict} (P0:{counts['P0']} P1:{counts['P1']} P2:{counts['P2']})",
+                    )
+                    state.append_timeline(
+                        role="cx",
+                        kind="review",
+                        title=f"{reviewer_tag} · R{round_num} 最终全量终审 (effort={final_effort})",
+                        body=review_result.summary,
+                        round_num=round_num,
+                        sha=sync.head_sha,
+                        verdict=review_result.verdict,
+                        counts=counts,
+                        issues=[asdict(i) for i in review_result.issues],
+                        checks_run=review_result.checks_run,
+                        log_ref={"round": round_num, "kind": "final_review"},
+                    )
+                    emit(
+                        f"R{round_num}: 最终全量终审结论={review_result.verdict} "
+                        f"(P0={counts['P0']} P1={counts['P1']} P2={counts['P2']} P3={counts['P3']})"
+                    )
+
+                    state.set_node("JUDGE", "running", "裁决 AI 分诊终审结果与最新提交核验")
+                    save_and_notify(state)
+                    review_result, blocking, escalate_issues, fingerprint, counts = _apply_arbiter(
+                        review_result, DiffStats(available=False), file_prefix="final_"
+                    )
+                    queued_notes.extend(_consume_queued())
+
+            # Decision gate 1: PASS (only pass if no blocking/escalated issues, no queued user notes, AND GitLab HEAD still matches)
+            if review_result.verdict == "PASS" and not blocking and not escalate_issues and not queued_notes:
                 try:
                     latest_meta = reviewer.fetch_mr_meta(target.iid)
                 except ReviewerError as exc:
@@ -733,12 +950,13 @@ def run_mr_loop(
                 rec.outcome = "PASSED"
                 rec.finished_at = utc_now_iso()
                 audit_tag = "最终全量终审通过" if final_audit_ran else "独立审查通过"
-                rec.note = f"{audit_tag}（0 P0/P1/P2）"
+                defer_hint = f"（已降级备案 {len(state.deferred_issues)} 项）" if state.deferred_issues else ""
+                rec.note = f"{audit_tag}（0 P0/P1/P2）{defer_hint}"
                 state.rounds.append(rec)
                 state.status = "PASSED"
                 state.phase = "DONE"
                 state.stop_reason = (
-                    f"第 {round_num} 轮全新 {reviewer_tag} {audit_tag}（提交 {sync.head_sha[:10]}，0 P0/P1/P2）"
+                    f"第 {round_num} 轮全新 {reviewer_tag} {audit_tag}（提交 {sync.head_sha[:10]}，0 P0/P1/P2）{defer_hint}"
                 )
                 state.set_node("JUDGE", "done", "通过")
                 state.set_node("LOCAL_FIX", "done", "无需修复")
@@ -756,7 +974,7 @@ def run_mr_loop(
                 emit(state.stop_reason)
                 return finish_run(state)
 
-            # Decision gate 2: BLOCKED or human product decision needed
+            # Decision gate 2: BLOCKED or human/arbiter escalation needed
             if review_result.verdict == "BLOCKED":
                 rec.outcome = "BLOCKED"
                 rec.finished_at = utc_now_iso()
@@ -772,7 +990,7 @@ def run_mr_loop(
                 emit(state.stop_reason)
                 return finish_run(state)
 
-            human_issues = [i for i in blocking if i.needs_human_decision]
+            human_issues = list(escalate_issues)
             if human_issues and not queued_notes:
                 titles = "；".join(f"{i.id}:{i.title}" for i in human_issues)
                 rec.outcome = "BLOCKED"

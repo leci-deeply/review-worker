@@ -204,6 +204,7 @@ class RoundRecord:
     base_sha: str = ""
     finished_at: str = ""
     review_verdict: str = ""
+    review_tier: str = ""
     review_summary: str = ""
     severity_counts: dict[str, int] = field(default_factory=dict)
     blocking_fingerprint: list[str] = field(default_factory=list)
@@ -249,6 +250,9 @@ class MrRunState:
     nodes: list[dict[str, Any]] = field(default_factory=default_pipeline_nodes)
     timeline: list[dict[str, Any]] = field(default_factory=list)
     queued_messages: list[str] = field(default_factory=list)
+    deferred_issues: list[dict[str, Any]] = field(default_factory=list)
+    last_full_high_sha: str = ""
+    extra_full_audits_used: int = 0
     rounds: list[RoundRecord] = field(default_factory=list)
 
     def reset_nodes_for_round(self, keep_init_done: bool = False) -> None:

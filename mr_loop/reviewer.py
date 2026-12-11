@@ -119,10 +119,23 @@ def build_review_prompt(
     prev_reviewed_sha: str = "",
     prev_issues: list[ReviewIssue] | None = None,
     review_kind: str = "full",
+    deferred_issues: list[dict[str, Any]] | None = None,
 ) -> str:
     extra_block = ""
     if extra_instructions.strip():
         extra_block = f"\n## 额外审查要求\n{extra_instructions.strip()}\n"
+
+    deferred_block = ""
+    if deferred_issues:
+        d_lines = [
+            f"- [{d.get('file', '')}] {d.get('title', '')}（已裁决降级备案：{d.get('reason', '')}）"
+            for d in deferred_issues[-12:]
+        ]
+        deferred_block = (
+            "\n## 已裁决降级备案项（勿重复报为阻断项，除非本轮新改动将其恶化为 P0/P1）\n"
+            + "\n".join(d_lines)
+            + "\n"
+        )
 
     desc_snippet = (meta.description or "").strip()
     if len(desc_snippet) > 1500:
@@ -156,13 +169,13 @@ def build_review_prompt(
 
 ## 上轮待确认关闭的问题清单
 {prev_issues_block}
-{extra_block}
+{deferred_block}{extra_block}
 ## 定向复审步骤与硬性要求
 1. 首先核实 `git -C {repo_dir} rev-parse HEAD` 必须等于 `{head_sha}`；若不一致，直接返回 `verdict="BLOCKED"`。
 2. **聚焦本轮增量修复**：优先检查 `git -C {repo_dir} diff --stat {prev_reviewed_sha}..{head_sha}` 与 `git -C {repo_dir} diff {prev_reviewed_sha}..{head_sha}`，结合相关受影响文件的调用链做验证：
    - 逐条核实上述「上轮问题清单」是否已彻底修复；
    - 检查本轮新增修改是否引入新的回归、边界错误、跨调用/回调状态漂移、大小写不匹配或回滚/契约问题；
-   - **不要重新发散扫描本轮未触及的旧代码，也不要把风格偏好标为 P0/P1/P2**（未触及文件的最终兜底会由后续全量终审门禁负责）。
+   - **严禁发散扫描本轮未触及的旧代码，也不要把风格偏好或极端假设过度防御标为 P0/P1/P2**。
 3. **效率护栏（必守）**：禁止全盘 `find` 搜索或尝试寻找/启动 `docker`、`podman`、`mysqld`、`mariadbd`、`redis-server` 等外部服务，也不要跑全仓重型测试；只做源码/调用链审查与必要的轻量单测或静态检查。
 4. 只有当你能给出**确切文件路径、行号、触发条件和代码证据**时才记为问题；确需产品口径拍板时将 `needs_human_decision` 设为 `true`。
 5. **禁止修改任何源码文件、禁止提交、禁止推送、禁止部署**。
@@ -188,7 +201,7 @@ def build_review_prompt(
 
 ## MR 描述摘要
 {desc_snippet or "(无)"}
-{extra_block}
+{deferred_block}{extra_block}
 ## 终审步骤与实证验证要求
 1. 首先核实 `git -C {repo_dir} rev-parse HEAD` 必须等于 `{head_sha}`；若不一致，直接返回 `verdict="BLOCKED"`。
 2. **完整全量复核（忽略中间增量轮次）**：必须基于完整改动 `git -C {repo_dir} diff --stat {base_sha}..{head_sha}` 与 `git -C {repo_dir} diff {base_sha}..{head_sha}` 逐文件审查，尤其重点复核早期提交新增但最近几轮未再触及的文件和工具脚本，以及上下游调用链和最终代码整体一致性。
@@ -231,11 +244,11 @@ def build_review_prompt(
 
 ## MR 描述摘要
 {desc_snippet or "(无)"}
-{extra_block}
+{deferred_block}{extra_block}
 ## 审查步骤与硬性要求
 1. 首先核实 `git -C {repo_dir} rev-parse HEAD` 必须等于 `{head_sha}`；若不一致，直接返回 `verdict="BLOCKED"`。
-2. 检查完整改动：`git -C {repo_dir} diff --stat {base_sha}..{head_sha}` 与 `git -C {repo_dir} diff {base_sha}..{head_sha}`，并阅读受影响文件的完整上下文与上下游调用链，不要只看单行 diff。
-3. **效率护栏（必守）**：禁止全盘 `find` 搜索或尝试寻找/启动 `docker`、`podman`、`mysqld`、`mariadbd`、`redis-server` 等外部服务，也不要跑无关的全仓测试；聚焦源码逻辑、调用链核查与受影响模块的轻量单测/静态检查。
+2. 检查完整改动：`git -C {repo_dir} diff --stat {base_sha}..{head_sha}` 与 `git -C {repo_dir} diff {base_sha}..{head_sha}`，并阅读受影响文件的完整上下文与上下游调用链，一次性将核心问题查全，不要只看单行 diff。
+3. **定向实证复现与效率护栏（必守）**：对疑似 P0/P1/P2 路径，尽量用受影响模块的轻量定向单测或在 `/tmp` 编写最小复现脚本验证（运行后清理干净，确保 `{repo_dir}` 的 `git status` 干净）；禁止全盘 `find` 搜索或尝试寻找/启动 `docker`、`podman`、`mysqld`、`mariadbd`、`redis-server` 等外部守护进程，也不要跑无关的全仓重型测试。
 4. 重点检查以下工程质量维度（按实际改动命中项检查）：
    - 正确性与边界条件（空值、错误分支、状态机转换、幂等性、重试/超时/取消）
    - 并发/竞态/锁顺序/数据一致性/SQL 性能与行数放大
@@ -485,6 +498,7 @@ class LocalReviewClient:
         review_kind: str = "full",
         effort_override: str = "",
         artifact_tag: str = "",
+        deferred_issues: list[dict[str, Any]] | None = None,
         on_output_line: Callable[[str], None] | None = None,
     ) -> tuple[ReviewResult, str, str]:
         prompt = build_review_prompt(
@@ -498,6 +512,7 @@ class LocalReviewClient:
             prev_reviewed_sha=prev_reviewed_sha,
             prev_issues=prev_issues,
             review_kind=review_kind,
+            deferred_issues=deferred_issues,
         )
         artifacts = Path(sync.artifacts_dir)
         artifacts.mkdir(parents=True, exist_ok=True)
@@ -1079,6 +1094,7 @@ class SSHReviewClient:
         review_kind: str = "full",
         effort_override: str = "",
         artifact_tag: str = "",
+        deferred_issues: list[dict[str, Any]] | None = None,
         on_output_line: Callable[[str], None] | None = None,
     ) -> tuple[ReviewResult, str, str]:
         prompt = build_review_prompt(
@@ -1092,6 +1108,7 @@ class SSHReviewClient:
             prev_reviewed_sha=prev_reviewed_sha,
             prev_issues=prev_issues,
             review_kind=review_kind,
+            deferred_issues=deferred_issues,
         )
         schema_b64 = base64.b64encode(
             json.dumps(REVIEW_JSON_SCHEMA, ensure_ascii=False, indent=2).encode("utf-8")

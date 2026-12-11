@@ -48,9 +48,11 @@ def format_mr_notification(state: MrRunState, workbench_url: str = "http://127.0
 
     if state.status == "PASSED":
         header = f"【MR 审查通过】!{state.mr_iid} {title}"
+        deferred_count = len(state.deferred_issues or [])
+        defer_note = f" · 已降级备案 {deferred_count} 项" if deferred_count else ""
         lines = [
             header,
-            f"结果：0 P0 / 0 P1 / 0 P2（第 {state.current_round or 1} 轮通过）",
+            f"结果：0 P0 / 0 P1 / 0 P2（第 {state.current_round or 1} 轮通过{defer_note}）",
         ]
     else:
         status_label = {
@@ -68,6 +70,14 @@ def format_mr_notification(state: MrRunState, workbench_url: str = "http://127.0
             if len(reason) > 160:
                 reason = reason[:157] + "..."
             lines.append(f"说明：{reason}")
+
+    if state.deferred_issues:
+        brief = []
+        for idx, item in enumerate(state.deferred_issues[:3], 1):
+            t = str(item.get("title") or "").strip()[:32]
+            brief.append(f"{idx}) {t}")
+        more = f" 等共 {len(state.deferred_issues)} 项" if len(state.deferred_issues) > 3 else ""
+        lines.append(f"备案边缘项（可在工作台退回必修）：{'；'.join(brief)}{more}")
 
     branch_part = f" · {state.source_branch}" if state.source_branch else ""
     lines.append(f"版本：{sha}{branch_part}")
